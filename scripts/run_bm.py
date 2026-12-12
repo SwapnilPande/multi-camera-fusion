@@ -9,8 +9,8 @@ Each sparse point is written as `sensor_depth` (2x2 splat, survives the model's 
   envs/mapanything/bin/python scripts/run_bm.py CLIP [--sparse tri,oak] [--oak-pose free|given] [--past N]
       [--perturbed] [--holdout scene_camera] [--past-layout 0,1,2] [--long 518]
 
-Loads the model once. Writes CLIP/out/BM_mapanything[_tags]/<i>.npz (`views`, `view_T`, `oak_T_<oak>`) and
-summary.json (seconds / peak VRAM per frame, sparse point counts).
+Loads the model once. Writes CLIP/out/BM_mapanything[_tags]/<i>.npz (`views`, `view_T`, `oak_T_<oak>`, plus the
+model's OAK depth `oak_depth_<oak>`) and summary.json (seconds / peak VRAM per frame, sparse point counts).
 """
 
 import argparse
@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_b import frame_views  # noqa: E402
 
-from mcf.dataset import FISHEYES, Clip  # noqa: E402
+from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
 from mcf.views import clip_views, posed  # noqa: E402
 
 
@@ -53,7 +53,7 @@ class Sparse:
     """Sparse metric z-depth points on the fisheye views from the clip's matches: arrays f, c, u, v, z, src
     (src 0 = triangulated, 1 = OAK depth transfer)."""
 
-    def __init__(self, clip, flat, kinds, holdout, oak_T=None, min_conf=0.5, min_angle=2.0, max_gap=0.03, max_z=8.0,
+    def __init__(self, clip, flat, kinds, holdout, min_conf=0.5, min_angle=2.0, max_gap=0.03, max_z=8.0,
                  temporal=True):
         z = np.load(Path(clip.root) / "matches" / "matches.npz")
         names = list(z["cams"])
@@ -71,8 +71,7 @@ class Sparse:
                     n, v = flat[c]
                     Tc = posed(v, fr.cams[n].base_from_optical).base_from_optical
                 else:
-                    o = names[c]
-                    Tc = oak_T[f][o] if oak_T and (f, o) in oak_T else fr.cams[o].base_from_optical
+                    Tc = fr.cams[names[c]].base_from_optical
                 pose[f, c] = odom(clip, f) @ Tc
             return pose[f, c]
 
@@ -171,6 +170,8 @@ def odom(clip, i):
 def groups(m, *cols):
     """(key tuple, index array) per distinct key among rows where m."""
     idx = np.nonzero(m)[0]
+    if not len(idx):
+        return
     keys, inv = np.unique(np.stack([c[idx] for c in cols], 1), axis=0, return_inverse=True)
     order = np.argsort(inv.ravel(), kind="stable")
     for g, part in enumerate(np.split(idx[order], np.cumsum(np.bincount(inv.ravel(), minlength=len(keys)))[:-1])):
@@ -187,11 +188,23 @@ def robust_depth(D, uv, rel=0.05):
     return np.where((lo > 0.1) & (hi < lo * (1 + rel)), np.median(nb, 1), 0.0)
 
 
-def infer(model, items, sd, free_oak, a):
+def to_size(x, W, H):
+    """An OAK item resampled to W x H (the model call needs one image size): image, K, sensor depth."""
+    h, w = x[1].shape[:2]
+    if (w, h) == (W, H):
+        return x
+    sx, sy = W / w, H / h
+    K = x[2].copy()
+    K[0, 0], K[1, 1], K[0, 2], K[1, 2] = K[0, 0] * sx, K[1, 1] * sy, (K[0, 2] + 0.5) * sx - 0.5, (K[1, 2] + 0.5) * sy - 0.5
+    d = None if x[4] is None else cv2.resize(x[4], (W, H), interpolation=cv2.INTER_NEAREST)
+    return (x[0], cv2.resize(x[1], (W, H), interpolation=cv2.INTER_LINEAR), K, x[3], d, x[5])
+
+
+def infer(model, items, sd, free, a):
     """One MapAnything call. Returns [(depth, conf)], world_from_cam_pred | None, seconds, peak GB."""
     import predict_depth as PD
     import torch
-    known = np.array([not (x[5] and free_oak) for x, _, _ in items])
+    known = np.array([not (x[5] and x[0] in free) for x, _, _ in items])
     rgbs = [cv2.cvtColor(x[1], cv2.COLOR_BGR2RGB) for x, _, _ in items]
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
@@ -212,6 +225,7 @@ def main():
                     help="two passes: drop sparse points off the no-sparse pass by more than this |log| (0 = off)")
     ap.add_argument("--poses-from", default=None, help="method under CLIP/out whose view_T / oak_T_* are the given poses")
     ap.add_argument("--oak-pose", choices=["free", "given"], default="given")
+    ap.add_argument("--free-oak", action="append", default=[], help="this OAK's pose is free (others as --oak-pose)")
     ap.add_argument("--past", type=int, default=0, help="also feed the fisheye views of N earlier frames")
     ap.add_argument("--stride", type=int, default=2, help="frame gap between past frames")
     ap.add_argument("--past-layout", default="0,1,2", help="view indices (mcf.views.LAYOUT) used for past frames")
@@ -226,7 +240,9 @@ def main():
     clip = Clip(a.clip, "frames_wobble.jsonl" if a.perturbed else "frames.jsonl")
     play = [int(x) for x in a.past_layout.split(",")]
     src = "T" if a.t_sparse else ("+".join(kinds) if kinds else "nosparse")
+    free = set(OAKS) if a.oak_pose == "free" else set(a.free_oak)
     tags = "".join(["_" + src, f"_g{a.gate:g}" if a.gate else "", f"_oak{a.oak_pose}",
+                    "".join(f"_free-{o.split('_')[0]}" for o in a.free_oak if a.oak_pose == "given"),
                     f"_past{a.past}" if a.past else "", "" if a.long == 518 else f"_L{a.long}",
                     f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", "_pert" if a.perturbed else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
@@ -234,7 +250,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     views = clip_views(clip)
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
-    nv, V = len(views[flat[0][0]]), len(flat)
+    nv, V = (len(views[flat[0][0]]) if flat else 1), len(flat)
     sp = Sparse.from_t(a.t_sparse) if a.t_sparse else Sparse(clip, flat, kinds, a.holdout) if kinds else None
     if sp:
         print(f"sparse points: {sp.counts()}", flush=True)
@@ -258,6 +274,8 @@ def main():
             continue
         world = np.linalg.inv(odom(clip, i))  # world = this frame's base_link
         cur = views_of(i, np.eye(4), a.holdout)
+        H, W = cur[0][1].shape[:2]
+        cur = [to_size(x, W, H) for x in cur]
         items = [(x, i, k) for k, x in enumerate(cur)]  # (item, frame, index in frame_views)
         for p in range(1, a.past + 1):
             j = i - p * a.stride
@@ -265,18 +283,17 @@ def main():
                 break
             items += [(x, j, k) for k, x in enumerate(views_of(j, world @ odom(clip, j), ["all"]))
                       if not x[5] and k % nv in play]
-        H, W = cur[0][1].shape[:2]
         zero = np.zeros((H, W), np.float32)
         oak_sd = [(zero if x[4] is None else x[4]) if x[5] else zero for x, _, _ in items]
         dt = vram = 0.0
         kept = None
         if sp is not None and a.gate:
-            res, _, t, g = infer(model, items, np.stack(oak_sd), a.oak_pose == "free", a)
+            res, _, t, g = infer(model, items, np.stack(oak_sd), free, a)
             dt, vram = dt + t, max(vram, g)
             kept = sum(sp.gate(fr, k, d, a.gate) for (x, fr, k), (d, _) in zip(items, res) if not x[5])
         sd = np.stack([sp.depth(fr, k, H, W) if (sp is not None and not x[5]) else s
                        for (x, fr, k), s in zip(items, oak_sd)])
-        res, c2w, t, g = infer(model, items, sd, a.oak_pose == "free", a)
+        res, c2w, t, g = infer(model, items, sd, free, a)
         dt, vram = dt + t, max(vram, g)
         depth = np.zeros((V, H, W), np.float16)
         oak_T = {}
@@ -284,10 +301,12 @@ def main():
             if fr != i:
                 continue
             if x[5]:
-                oak_T[f"oak_T_{x[0]}"] = c2w[q] if (a.oak_pose == "free" and c2w is not None) else x[3]
+                oak_T[f"oak_T_{x[0]}"] = c2w[q] if (x[0] in free and c2w is not None) else x[3]
+                oak_T[f"oak_depth_{x[0]}"] = np.nan_to_num(d, nan=0, posinf=0, neginf=0).astype(np.float16)
             else:
                 depth[k] = np.nan_to_num(d, nan=0, posinf=0, neginf=0)
-        np.savez_compressed(out / f"{i:06d}.npz", views=depth, view_T=np.stack([x[3] for x in cur[:V]]), **oak_T)
+        np.savez_compressed(out / f"{i:06d}.npz", views=depth, view_T=np.array([x[3] for x in cur[:V]]).reshape(V, 4, 4),
+                            **oak_T)
         nsp = int(sum((sd[q] > 0).sum() for q, (x, _, _) in enumerate(items) if not x[5]) / 4)
         summ["frames"][str(i)] = {"images": len(items), "s": round(dt, 2), "vram_gb": round(vram, 2), "sparse_px": nsp,
                                   "gate_kept": kept}
