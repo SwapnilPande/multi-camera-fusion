@@ -54,9 +54,12 @@ class Sparse:
     """Sparse metric z-depth points on the fisheye views from the clip's matches: arrays f, c, u, v, z, src
     (src 0 = triangulated, 1 = OAK depth transfer)."""
 
-    def __init__(self, clip, flat, kinds, holdout, masks, cam_T=None, min_conf=0.5, min_angle=2.0, max_gap=0.03,
-                 max_z=8.0, temporal=True):
-        """cam_T(frame, cam index, name) -> base_from_optical (default: the clip's recorded poses)."""
+    def __init__(self, clip, flat, kinds, holdout, masks, cam_T=None, world_T=None, min_conf=0.5, min_angle=2.0,
+                 max_gap=0.03, max_z=8.0, temporal=True):
+        """cam_T(frame, cam index, name) -> base_from_optical, world_T(frame) -> world_from_base (default: the
+        clip's recorded poses and odometry)."""
+        cam_T = cam_T or recorded_T(clip, flat)
+        world_T = world_T or (lambda j: odom(clip, j))
         z = np.load(Path(clip.root) / "matches" / "matches.npz")
         names = list(z["cams"])
         V = len(flat)
@@ -68,7 +71,7 @@ class Sparse:
 
         def T(f, c):
             if (f, c) not in pose:
-                pose[f, c] = odom(clip, f) @ (cam_T or recorded_T(clip, flat))(f, c, names[c])
+                pose[f, c] = world_T(f) @ cam_T(f, c, names[c])
             return pose[f, c]
 
         f0 = clip[int(fa.min())]
@@ -186,15 +189,28 @@ def recorded_T(clip, flat):
     return T
 
 
+def method_poses(pose_src):
+    @functools.lru_cache(maxsize=8)
+    def poses_of(j):
+        r = np.load(pose_src / f"{j:06d}.npz")
+        return {k: r[k] for k in r.files if k in ("view_T", "world_from_base") or k.startswith("oak_T_")}
+    return poses_of
+
+
+def make_world_T(clip, pose_src=None):
+    """world_T(j): world_from_base of frame j, from pose_src's world_from_base if it has one, else odometry."""
+    poses_of = method_poses(pose_src) if pose_src is not None else None
+    if poses_of is not None and "world_from_base" in poses_of(0):
+        return lambda j: poses_of(j)["world_from_base"]
+    return lambda j: odom(clip, j)
+
+
 def make_cam_T(clip, flat, pose_src=None, mounts=None):
     """cam_T(j, c, name): base_from_optical of view c (< V) / OAK `name` at frame j, from the method dir pose_src
     (view_T, oak_T_<oak>) if given, else from `mounts` {fisheye: base_from_optical}, else as recorded."""
     V, rec, mounts = len(flat), recorded_T(clip, flat), {} if mounts is None else mounts
 
-    @functools.lru_cache(maxsize=8)
-    def poses_of(j):
-        r = np.load(pose_src / f"{j:06d}.npz")
-        return {k: r[k] for k in r.files if k == "view_T" or k.startswith("oak_T_")}
+    poses_of = method_poses(pose_src)
 
     def cam_T(j, c, name):
         if pose_src is not None:
@@ -312,6 +328,7 @@ def main():
     ap.add_argument("--gate", type=float, default=0.0,
                     help="two passes: drop sparse points off the no-sparse pass by more than this |log| (0 = off)")
     ap.add_argument("--calib", type=int, default=0, help="estimate fisheye mounts with MapAnything on N frames first")
+    ap.add_argument("--no-temporal", action="store_true", help="no cross-frame triangulation")
     ap.add_argument("--post-scale", action="store_true",
                     help="rescale each output view by the median ratio of its sparse points to it")
     ap.add_argument("--poses-from", default=None, help="method under CLIP/out whose view_T / oak_T_* are the given poses")
@@ -338,7 +355,7 @@ def main():
                     "".join(f"_free-{o.split('_')[0]}" for o in a.free_oak if a.oak_pose == "given"),
                     f"_past{a.past}" if a.past else "", "" if a.long == 518 else f"_L{a.long}",
                     f"_P-{a.poses_from}" if a.poses_from else "", f"_cal{a.calib}" if a.calib else "",
-                    "_ps" if a.post_scale else "",
+                    "_ps" if a.post_scale else "", "_notemp" if a.no_temporal else "",
                     "_vpred" if a.view_pose == "pred" else "", "_pert" if a.perturbed else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     out = Path(a.clip) / "out" / f"BM_mapanything{tags}"
@@ -349,7 +366,8 @@ def main():
     nv, V = (len(views[flat[0][0]]) if flat else 1), len(flat)
     masks = masks_for(a.clip, flat)
     mounts = {}  # fisheye -> base_from_optical from --calib (filled in below)
-    cam_T = make_cam_T(clip, flat, Path(a.clip) / "out" / a.poses_from if a.poses_from else None, mounts)
+    pose_src = Path(a.clip) / "out" / a.poses_from if a.poses_from else None
+    cam_T, world_T = make_cam_T(clip, flat, pose_src, mounts), make_world_T(clip, pose_src)
 
     def views_of(j, world_from_base, holdout):
         """frame_views of frame j (OAK inputs masked and at the view size), placed by cam_T."""
@@ -372,7 +390,7 @@ def main():
                                                       "mounts": {n: M.tolist() for n, M in cal_mounts.items()}}, indent=1))
         print("calibrated mounts, spread deg:", {n[8:]: round(x, 2) for n, x in spread.items()}, flush=True)
     sp = (Sparse.from_t(a.t_sparse) if a.t_sparse else
-          Sparse(clip, flat, kinds, a.holdout, masks, cam_T) if kinds else None)
+          Sparse(clip, flat, kinds, a.holdout, masks, cam_T, world_T, temporal=not a.no_temporal) if kinds else None)
     if sp:
         print(f"sparse points: {sp.counts()}", flush=True)
     frames = range(len(clip))[slice(*[int(x) if x else None for x in a.frames.split(":")])] if a.frames else range(len(clip))
@@ -380,7 +398,7 @@ def main():
     for i in list(frames)[::a.every]:
         if (out / f"{i:06d}.npz").exists():
             continue
-        world = np.linalg.inv(odom(clip, i))  # world = this frame's base_link
+        world = np.linalg.inv(world_T(i))  # world = this frame's base_link
         cur = views_of(i, np.eye(4), a.holdout)
         H, W = cur[0][1].shape[:2]
         items = [(x, i, k) for k, x in enumerate(cur)]  # (item, frame, index in frame_views)
@@ -388,7 +406,7 @@ def main():
             j = i - p * a.stride
             if j < 0:
                 break
-            items += [(x, j, k) for k, x in enumerate(views_of(j, world @ odom(clip, j), ["all"]))
+            items += [(x, j, k) for k, x in enumerate(views_of(j, world @ world_T(j), ["all"]))
                       if not x[5] and k % nv in play]
         zero = np.zeros((H, W), np.float32)
         known = np.array([not (x[5] and x[0] in free) for x, _, _ in items])

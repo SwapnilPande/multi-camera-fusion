@@ -12,7 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evaluate import view_gt  # noqa: E402
-from run_bm import Sparse, make_cam_T, masks_for  # noqa: E402
+from run_bm import Sparse, make_cam_T, make_world_T, masks_for  # noqa: E402
 
 from mcf.dataset import FISHEYES, Clip  # noqa: E402
 from mcf.views import clip_views  # noqa: E402
@@ -62,7 +62,8 @@ def main():
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
     sp = Sparse.from_t(a.t_sparse) if a.t_sparse else Sparse(
         clip, flat, a.sparse.split(","), [], masks_for(a.clip, flat),
-        make_cam_T(clip, flat, Path(a.clip) / "out" / a.poses_from if a.poses_from else None), min_conf=a.min_conf, min_angle=a.min_angle, max_gap=a.max_gap,
+        make_cam_T(clip, flat, Path(a.clip) / "out" / a.poses_from if a.poses_from else None),
+        make_world_T(clip, Path(a.clip) / "out" / a.poses_from if a.poses_from else None), min_conf=a.min_conf, min_angle=a.min_angle, max_gap=a.max_gap,
         temporal=not a.no_temporal)
     report(sp, true, flat)
     if a.gate_ref:
