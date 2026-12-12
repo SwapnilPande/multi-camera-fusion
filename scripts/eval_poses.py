@@ -6,8 +6,8 @@
   oak:<name>   rotation error (deg) of oak_T_<name> vs frames.jsonl, and the median displacement (cm) of the OAK's
                depth points placed with it (as tests/test_register.py); `recorded` = the perturbed input poses
   base         world_from_base translation (cm) / rotation (deg) error, relative to frame 0, when the truth is known:
-               gt_world_from_base (synth_clip --odom-scale/--odom-drift; odometry = odom_from_base) or, on sim clips,
-               odom_from_base (odometry = odom_noisy); `odom` = the raw odometry
+               gt_world_from_base (synth_clip --odom-scale/--odom-drift, sim clips) or, on older sim clips,
+               frames.jsonl odom_from_base; `odom` = the odometry the robot reports (frames_wobble.jsonl)
 """
 
 import argparse
@@ -63,12 +63,12 @@ def main():
                 r[f"oak:{o}"] = {"rot_deg": float(np.mean([x[0] for x in e])), "rot_deg_max": float(np.max([x[0] for x in e])),
                                  "point_cm": float(np.mean([x[1] for x in e]))}
         recs = [true.records[i] for i in frames]
-        gt_key, od_key = (("gt_world_from_base", "odom_from_base") if all("gt_world_from_base" in x for x in recs) else
-                          ("odom_from_base", "odom_noisy") if all("odom_noisy" in x for x in recs) else (None, None))
+        gt_key = ("gt_world_from_base" if all("gt_world_from_base" in x for x in recs) else
+                  "odom_from_base" if all("odom_noisy" in x for x in recs) else None)
         if m != "recorded" and gt_key and (m == "odom" or "world_from_base" in np.load(src / f"{frames[0]:06d}.npz")):
             G = np.stack([np.array(x[gt_key]) for x in recs])
-            if m == "odom":
-                E = np.stack([np.array(x[od_key]) for x in recs])
+            if m == "odom":  # what the robot reports: frames_wobble's odometry (odom_noisy on older sim clips)
+                E = np.stack([np.array(pert.records[i].get("odom_noisy", pert.records[i]["odom_from_base"])) for i in frames])
             else:
                 E = np.stack([np.load(src / f"{i:06d}.npz")["world_from_base"] for i in frames])
             G, E = np.linalg.inv(G[0]) @ G, np.linalg.inv(E[0]) @ E

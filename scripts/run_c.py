@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcf.bundle import (Corr, FloorObs, Odom, Problem, Rig, Sigmas, State, cam_T, linearize, log_grad,  # noqa: E402
                         make_anchors, make_floor, norm_xy, rays, residual_stats, solve)
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
-from mcf.views import rig_views  # noqa: E402
+from mcf.views import clip_views  # noqa: E402
 from run_a import clip_floor  # noqa: E402
 
 
@@ -37,7 +37,7 @@ def setup(clip_dir, model, perturbed, holdout=(), frames_slice=None):
         frames = frames[slice(*[int(x) if x else None for x in frames_slice.split(":")])]
     f0 = clip[frames[0]]
     fes = [n for n in FISHEYES if n in f0.cams]
-    views = rig_views({n: f0.cams[n] for n in fes})
+    views = clip_views(clip)  # nominal layout, as pred/ and matches.npz
     flat = [(n, v) for n in fes for v in views[n]]
     oaks = [o for o in OAKS if o in f0.cams and o not in holdout]
     cams = [v for _, v in flat] + [f0.cams[o] for o in oaks]
@@ -83,7 +83,7 @@ def load_pred(clip, model, i):
     return np.load(clip.root / "pred" / model / f"{i:06d}.npz")["views"].astype(np.float32)
 
 
-def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0):
+def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0, max_matches=None):
     """CLIP/matches/matches.npz -> Corr rows (source = the side with depth; OAK sensor depth preferred)."""
     p = clip.root / "matches" / "matches.npz"
     if not p.exists():
@@ -97,6 +97,8 @@ def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0):
     fb = np.array([fmap.get(i, -1) for i in m["fb"]])
     ca, cb = cmap[m["ca"]], cmap[m["cb"]]
     keep = (fa >= 0) & (fb >= 0) & (ca >= 0) & (cb >= 0)
+    if max_matches and keep.sum() > max_matches:  # uniform subsample (memory)
+        keep[np.random.default_rng(0).permutation(np.nonzero(keep)[0])[max_matches:]] = False
     fa, fb, ca, cb, uva, uvb = fa[keep], fb[keep], ca[keep], cb[keep], m["uva"][keep], m["uvb"][keep]
     # depth at both ends
     da, db = np.zeros(len(fa)), np.zeros(len(fa))
@@ -177,6 +179,8 @@ def main():
     ap.add_argument("--outer", type=int, default=3, help="re-assign anchors/floor this many times")
     ap.add_argument("--iters", type=int, default=15)
     ap.add_argument("--anchors-per-frame", type=int, default=3000)
+    ap.add_argument("--max-matches", type=int, default=400000)
+    ap.add_argument("--gate-px", type=float, default=40.0, help="drop matches off by more than this at the initial state")
     a = ap.parse_args()
     t0 = time.time()
     sg = Sigmas()
@@ -190,7 +194,7 @@ def main():
     pb = Problem(rig, ref, plane=plane, sg=sg, odom=Odom(odometry(clip, frames, a.perturbed),
                                                          None if a.no_gyro else gyro_dyaw(clip, frames)))
     if not a.no_matches:
-        pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st)
+        pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st, a.gate_px, a.max_matches)
     for it in range(a.outer):
         pb.anchors, pb.floor = build_obs(clip, a.model, frames, rig, oaks, st, plane, sg,
                                          a.anchors_per_frame // max(1, len(oaks)))
@@ -216,7 +220,7 @@ def main():
         for c in range(V):
             x, y = 2 * u / (rig.size[c, 0] - 1) - 1, 2 * v / (rig.size[c, 1] - 1) - 1
             fixed.append(pred[c] * np.exp(st.s[k, c, 0] + st.s[k, c, 1] * x + st.s[k, c, 2] * y))
-        np.savez(out / f"{i:06d}.npz", views=np.stack(fixed).astype(np.float16), view_T=view_T, params=st.s[k],
+        np.savez_compressed(out / f"{i:06d}.npz", views=np.stack(fixed).astype(np.float16), view_T=view_T, params=st.s[k],
                  world_from_base=st.W[k], **{f"oak_T_{o}": st.oak[k, j] for j, o in enumerate(oaks)})
     fe_corr = {}
     for j, n in enumerate(fes):

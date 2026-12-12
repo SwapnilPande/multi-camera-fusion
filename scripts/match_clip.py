@@ -34,8 +34,10 @@ Output CLIP/matches/matches.npz (CLIP/matches/matches_<matcher>.npz for non-defa
   pair (N,) int32           row of pairs
   pairs (P,4) int32         fa ca fb cb per pair; pair_overlap (P,) float32 predicted overlap fraction
   info                      json str: matcher, arguments, frames file, seconds
-To use: view k of fisheye n at frame i is mcf.views.posed(rig_views(...)[n][k], clip[i].cams[n].base_from_optical)
-(a Pinhole; .rays(uv)); OAKs are clip[i].cams[oak]. Raw fisheye pixel of a view pixel: view.map_x/map_y[v, u].
+Layout: views = mcf.views.clip_views(clip) (nominal meta.json mounts, whatever the frames file; = pred/ layout;
+info["layout"] = "nominal"). To use: view k of fisheye n at frame i is posed(views[n][k],
+clip[i].cams[n].base_from_optical) with clip opened on the frames file you trust (a Pinhole; .rays(uv)); OAKs are
+clip[i].cams[oak]. Raw fisheye pixel of a view pixel: view.map_x/map_y[v, u].
 """
 
 import argparse
@@ -256,7 +258,7 @@ def main():
     res = {k: (np.concatenate(v) if v else np.zeros((0, 2) if k in ("uva", "uvb") else 0)).astype(dt[k])
            for k, v in out.items()}
     info = {"matcher": a.matcher, "args": vars(a), "frames_file": "frames_wobble.jsonl" if a.perturbed else "frames.jsonl",
-            "overlap_from": str(init) if init else f"pred/{a.model}", "chair_mask": bool(chair),
+            "overlap_from": str(init) if init else f"pred/{a.model}", "chair_mask": bool(chair), "layout": "nominal",
             "seconds": round(time.time() - t0, 1)}
     p = Path(a.clip) / "matches"
     p.mkdir(exist_ok=True)
