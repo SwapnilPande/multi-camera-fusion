@@ -7,7 +7,7 @@ clip/
   frames.jsonl   one line per frame: {"t", "odom_from_base": 4x4, "imu": {...} | null,
                                       "cams": {name: {"image": rel, "depth": rel|null, "gt_depth": rel|null,
                                                       "base_from_optical": 4x4 (this frame's TF)}}}
-  images/<cam>/<i>.jpg, depth/<cam>/<i>.png (uint16 mm, z-depth), gt/<cam>/<i>.npy (float32 m, z-depth
+  images/<cam>/<i>.jpg, depth/<cam>/<i>.png (uint16 mm, z-depth), gt/<cam>/<i>.npy (float32 or float16 m, z-depth
   for pinhole / ray distance for fisheye)
 """
 
@@ -52,7 +52,7 @@ class Frame:
 
     def gt(self, cam):
         p = self._rec["cams"][cam].get("gt_depth")
-        return None if p is None else np.load(self._root / p)
+        return None if p is None else np.load(self._root / p).astype(np.float32)
 
 
 class Clip:
@@ -76,8 +76,9 @@ class Clip:
 
 
 class ClipWriter:
-    def __init__(self, root, cameras_meta):
+    def __init__(self, root, cameras_meta, gt_dtype=np.float32):
         self.root = Path(root)
+        self.gt_dtype = gt_dtype
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "meta.json").write_text(json.dumps({"cameras": cameras_meta}, indent=1))
         self.f = open(self.root / "frames.jsonl", "w")
@@ -95,7 +96,7 @@ class ClipWriter:
             if c.get("gt") is not None:
                 p = f"gt/{name}/{self.n:06d}.npy"
                 (self.root / p).parent.mkdir(parents=True, exist_ok=True)
-                np.save(self.root / p, c["gt"].astype(np.float32))
+                np.save(self.root / p, c["gt"].astype(self.gt_dtype))
                 e["gt_depth"] = p
             rec["cams"][name] = e
         self.f.write(json.dumps(rec) + "\n")
