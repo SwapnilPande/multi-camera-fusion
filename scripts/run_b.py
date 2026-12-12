@@ -87,7 +87,7 @@ def main():
             if x[5] and not x[0].startswith("past"):
                 T = r["world_from_cam_pred"][idx] if (a.oak_pose == "free" and "world_from_cam_pred" in r) else x[3]
                 oak_T[f"oak_T_{x[0]}"] = T
-        np.savez(out / f"{i:06d}.npz", views=r["depth"][:n_views].astype(np.float16),
+        np.savez_compressed(out / f"{i:06d}.npz", views=r["depth"][:n_views].astype(np.float16),
                  view_T=np.stack([x[3] for x in items[:n_views]]), **oak_T)
         print(f"frame {i}: {len(items)} images", flush=True)
 

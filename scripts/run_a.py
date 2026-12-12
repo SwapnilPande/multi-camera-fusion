@@ -152,7 +152,7 @@ def main():
         p, corr = solve_frame(f, items, oak_names, prev_p, floor, a.wobble)
         prev_p = p
         fixed = apply_scales(items, p)
-        np.savez(out / f"{i:06d}.npz", views=np.stack(fixed).astype(np.float16),
+        np.savez_compressed(out / f"{i:06d}.npz", views=np.stack(fixed).astype(np.float16),
                  view_T=np.stack([it.cam.base_from_optical for it in items]), params=p,
                  **{f"oak_T_{o}": corr[o] @ f.cams[o].base_from_optical for o in corr})
         print(f"frame {i}: scale range {np.exp(p[:, 0]).min():.2f}-{np.exp(p[:, 0]).max():.2f}", flush=True)

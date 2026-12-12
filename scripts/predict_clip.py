@@ -62,7 +62,7 @@ def main():
                     res[i][key] = (d, cf)
         for i in idx:
             keys = [f"{n}/{k}" for n in FISHEYES if n in views for k in range(len(views[n]))]
-            np.savez(out / f"{i:06d}.npz",
+            np.savez_compressed(out / f"{i:06d}.npz",
                      views=np.stack([res[i][k][0] for k in keys]).astype(np.float16),
                      views_conf=np.stack([res[i][k][1] for k in keys]).astype(np.float16),
                      **{o: res[i][o][0].astype(np.float16) for o in OAKS if o in res[i]})

@@ -139,7 +139,7 @@ def main():
                 pred.append(zz)
         pd = Path(a.out) / "pred" / "fake"
         pd.mkdir(parents=True, exist_ok=True)
-        np.savez(pd / f"{i:06d}.npz", views=np.stack(pred).astype(np.float16), views_conf=np.ones_like(np.stack(pred), np.float16))
+        np.savez_compressed(pd / f"{i:06d}.npz", views=np.stack(pred).astype(np.float16), views_conf=np.ones_like(np.stack(pred), np.float16))
     w.close()
     # perturbed-pose record file: same frames, scene OAK wobbled
     lines = (Path(a.out) / "frames.jsonl").read_text().splitlines()
