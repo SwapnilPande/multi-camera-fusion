@@ -49,6 +49,8 @@ specifically wants **matching between cameras and with the OAK-Ds** exploited. F
   jobs (nice + 6 threads). It refuses to start when /home < 6 GB, /mnt/data < 3 GB or RAM available < 10 GB.
 - Keep a single job under ~10 GB VRAM and ~12 GB RAM. No parallel fan-out of processes; no `-j` builds.
 - Delete intermediates you no longer need (PNG frame dirs after mp4s, temp npz). Each agent: < 4 GB of new disk.
+  Write per-frame outputs with `np.savez_compressed` (~4.4x smaller). After scoring a variant keep its
+  metrics.json and delete its frame npz unless it is your current best (<= 2 frame-bearing variants per clip).
 - Never kill or renice processes you didn't start (other users, other agents, the Unreal editor).
 
 - One RTX 3090 on gengar shared by everyone (the Unreal sim holds ~6 GB). Keep each job < ~10 GB, run
