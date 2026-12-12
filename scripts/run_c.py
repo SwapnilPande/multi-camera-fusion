@@ -194,6 +194,22 @@ def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor, n_overlap
             (Corr.cat(overlaps) if overlaps else None))
 
 
+def calib_gate(st, ref, pb, min_oak=5000, max_epi_out=0.15, max_rot=3.0, max_trans=0.08):
+    """Accept --calib mounts only with enough OAK-lifted matches, a clean epipolar fit and plausible corrections."""
+    res = residual_stats(st, pb)
+    n_oak = res.get("match", {}).get("n", 0)
+    epi_out = res.get("epi", {}).get("outlier_frac", 1.0)
+    C = st.fe @ np.linalg.inv(ref.fe)
+    rot = max(rot_deg(c[:3, :3]) for c in C)
+    trans = float(np.max(np.linalg.norm(st.fe[:, :3, 3] - ref.fe[:, :3, 3], axis=1)))
+    why = [w for w, bad in ((f"{n_oak} OAK-lifted matches < {min_oak}", n_oak < min_oak),
+                            (f"epipolar outlier fraction {epi_out:.2f} > {max_epi_out}", epi_out > max_epi_out),
+                            (f"rotation correction {rot:.2f} deg > {max_rot}", rot > max_rot),
+                            (f"translation correction {trans * 100:.1f} cm > {max_trans * 100:.0f}", trans > max_trans)) if bad]
+    return {"accepted": not why, "why": why, "oak_matches": n_oak, "epi_outlier_frac": epi_out,
+            "max_rot_deg": rot, "max_trans_m": trans}
+
+
 def gyro_dyaw(clip, frames):
     recs = [clip.records[i] for i in frames]
     if not all(r.get("imu") and r["imu"].get("gyro") for r in recs):
@@ -228,7 +244,8 @@ def main():
     ap.add_argument("--prior-rows", type=float, default=Sigmas.prior_rows, help="mount prior row normalisation (0 = off)")
     ap.add_argument("--tag", default="", help="suffix for the output dir")
     ap.add_argument("--calib", action="store_true", help="geometric calibration stage: mounts (with translation), OAK "
-                    "wobble and poses from epipolar rows, OAK-depth-lifted matches and odometry only (no mono-depth rows)")
+                    "wobble and poses from epipolar rows, OAK-depth-lifted matches and odometry only (no mono-depth rows); "
+                    "mounts kept only if calib_gate accepts (else recorded)")
     ap.add_argument("--mounts-from", default=None, help="METHOD under CLIP/out (e.g. a --calib run): take its fisheye "
                     "mounts (view_T of its first frame) and OAK poses and hold them")
     ap.add_argument("--gate-px", type=float, default=40.0, help="drop matches off by more than this at the initial state")
@@ -277,6 +294,12 @@ def main():
         print(f"  odom scale {np.exp(st.k):.4f}, mean OAK correction "
               f"{np.mean([rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames)) for j in range(len(oaks))] or [0]):.2f} deg", flush=True)
 
+    gate = calib_gate(st, ref, pb) if a.calib else None
+    if gate is not None and not gate["accepted"]:
+        st.fe = ref.fe.copy()
+        print("calib gate REJECTED, recorded mounts kept:", gate["why"])
+    elif gate is not None:
+        print("calib gate accepted:", {k: v for k, v in gate.items() if k != "why"})
     tags = "".join(["_pert" if a.perturbed else "", "_calib" if a.calib else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noepi" if not a.max_epi else "", "_noinit" if a.no_init else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout), a.tag])
     out = Path(a.clip) / "out" / f"C_{a.model}{tags}"
@@ -304,7 +327,7 @@ def main():
                "fisheye_corrections": fe_corr,
                "oak_corrections_deg": {o: [rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames))]
                                        for j, o in enumerate(oaks)},
-               "residuals": residual_stats(st, pb), "sigmas": vars(sg), "seconds": time.time() - t0}
+               "residuals": residual_stats(st, pb), "sigmas": vars(sg), "seconds": time.time() - t0, "calib_gate": gate}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(f"odom scale {summary['odom_scale']:.4f}; fisheye corrections (deg) "
           f"{ {n: round(c['rot_deg'], 2) for n, c in fe_corr.items()} }; {summary['seconds']:.0f} s -> {out}")
