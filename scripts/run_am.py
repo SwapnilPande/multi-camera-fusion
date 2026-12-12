@@ -137,7 +137,7 @@ def main():
             f, items = load_frame(clip, i, pred_dir, views, fisheye_T)
             p, corr, st = solve_frame_am(f, items, oak_names, prev_p, floor, M, a, masks)
             prev_p = p
-            np.savez(out / f"{i:06d}.npz", views=np.stack(apply_scales(items, p)).astype(np.float16),
+            np.savez_compressed(out / f"{i:06d}.npz", views=np.stack(apply_scales(items, p)).astype(np.float16),
                      view_T=np.stack([it.cam.base_from_optical for it in items]), params=p,
                      **{f"oak_T_{o}": corr[o] @ f.cams[o].base_from_optical for o in corr})
             sf.write(json.dumps(st) + "\n")
