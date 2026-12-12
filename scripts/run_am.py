@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--frames", default=None, help="slice a:b:c")
     ap.add_argument("--perturbed", action="store_true", help="sim: use frames_wobble.jsonl (perturbed poses)")
     ap.add_argument("--fisheye-T", default=None, help="fisheye_T.json with refined mounts (run_a --refine-fisheyes)")
+    ap.add_argument("--mounts-from", default=None,
+                    help="fisheye mounts from another method's CLIP/out/<METHOD>/<first frame>.npz view_T (e.g. C, T)")
     ap.add_argument("--tag", default="", help="extra name suffix")
     a = ap.parse_args()
     clip = Clip(a.clip, "frames_wobble.jsonl" if a.perturbed else "frames.jsonl")
@@ -119,7 +121,8 @@ def main():
         frames = frames[slice(*[int(x) if x else None for x in a.frames.split(":")])]
     M = dict(np.load(Path(a.clip) / "matches" / "matches.npz"))
     tags = "".join(["_pert" if a.perturbed else "", "_ff" if a.ff else "", "_tri" if a.tri else "",
-                    "_om" if a.om else "", "" if a.wobble == "none" else f"_w{a.wobble}", "_fe" if a.fisheye_T else "", a.tag,
+                    "_om" if a.om else "", "" if a.wobble == "none" else f"_w{a.wobble}", "_fe" if a.fisheye_T else "",
+                    f"_m{a.mounts_from.split('_')[0]}" if a.mounts_from else "", a.tag,
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     out = Path(a.clip) / "out" / f"AM_{a.model}{tags}"
     out.mkdir(parents=True, exist_ok=True)
@@ -130,6 +133,10 @@ def main():
     floor = clip_floor(clip, frames[::max(1, len(frames) // 30)], oak_names)
     print(out.name, "floor:", None if floor is None else (floor[0].round(3), round(float(floor[1]), 3)))
     fisheye_T = {n: np.array(T) for n, T in json.loads(Path(a.fisheye_T).read_text()).items()} if a.fisheye_T else {}
+    if a.mounts_from:  # first view of each fisheye: mount = view_T @ inv(optical_from_view)
+        vt = np.load(Path(a.clip) / "out" / a.mounts_from / f"{frames[0]:06d}.npz")["view_T"]
+        flat = [(n, v) for n in views for v in views[n]]
+        fisheye_T = {n: vt[k] @ np.linalg.inv(v.optical_from_view) for k, (n, v) in enumerate(flat) if v.name.endswith("/0")}
     prev_p = None
     with open(out / "stats.jsonl", "w") as sf:
         for i in frames:
