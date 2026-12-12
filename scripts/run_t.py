@@ -2,11 +2,16 @@
 """Approach T: triangulate feature matches into sparse metric points per view, then densify the mono depth.
 
   python scripts/run_t.py CLIP --model M [--perturbed] [--holdout scene_camera] [--densify lin field ...]
-                          [--no-temporal]
+                          [--calib rot|none] [--mounts-from METHOD] [--no-temporal] [--oak-dense 8] [--reuse-sparse]
+
+Fisheye mounts: --calib rot (default) re-fits each fisheye's rotation from same-frame cross-fisheye and fisheye<->OAK
+matches; --mounts-from takes another method's view_T. Calibration error vs the true mounts is logged when the clip
+has them (report only). Tags: _nocal, _m<letter>, _notemp, _no-<oak>, _od<step>.
 
 Needs CLIP/pred/<model>/ (scripts/predict_clip.py) and CLIP/matches/matches.npz (scripts/match_clip.py).
 Sparse points (mcf/tri.py) -> CLIP/sparse/T<tags>.npz (k = frame, c = view index, u, v, z view z-depth, sig log-depth
-sigma, src 0 cross / 1 oak / 2 temporal, n merged observations) + T<tags>.json (counts; accuracy vs GT on sim).
+sigma, src 0 cross / 1 oak / 2 temporal, n merged observations, Tcam the cameras used) + T<tags>.json (counts,
+calibration, odometry scale vs PnP; accuracy vs GT on sim).
 Densifiers (each -> CLIP/out/T_<variant>_<model><tags>/<i>.npz in the shared format):
   lin    per view log-scale a + b x + c y fitted to the sparse points (ridge prior toward the frame's scale)
   quad   same with quadratic terms
@@ -29,7 +34,7 @@ from evaluate import view_gt  # noqa: E402
 
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
 from mcf.tri import (SRC, Gates, apply_view, build_sparse, calib_rows, calibrate_rig, fit_view, kvec,  # noqa: E402
-                     merge, residual_field, spread_to_siblings)
+                     merge, oak_grid_points, residual_field, spread_to_siblings)
 from mcf.views import clip_views, posed  # noqa: E402
 
 
@@ -185,6 +190,8 @@ def main():
                          "(not recommended: two-view rows cannot see baseline lengths)")
     ap.add_argument("--mounts-from", default=None,
                     help="start from another method's refined fisheye mounts: its CLIP/out/<METHOD>/<frame>.npz view_T")
+    ap.add_argument("--oak-dense", type=int, default=0, metavar="STEP",
+                    help="also use the anchor OAKs' sensor depth on a STEP px grid as sparse points (not just at matches)")
     ap.add_argument("--frames", default=None, help="slice a:b:c")
     ap.add_argument("--reuse-sparse", action="store_true", help="load CLIP/sparse/T<tags>.npz instead of rebuilding")
     a = ap.parse_args()
@@ -266,11 +273,22 @@ def main():
         print(json.dumps(stats))
 
         (root / "sparse").mkdir(exist_ok=True)
-        np.savez_compressed(sp_file, frames=np.array(frames), names=np.array(names), Tcam=Tcam, **sp)
+        np.savez_compressed(sp_file, frames=np.array(frames), names=np.array(names), Tcam=Tcam,
+                            **{k: sp[k].astype(t) for k, t in (("k", np.int32), ("c", np.int16), ("u", np.float32),
+                               ("v", np.float32), ("z", np.float32), ("sig", np.float32), ("src", np.int8), ("n", np.int16))})
         acc = gt_accuracy(root, frames, flat, sp)
         acc["build"] = stats
         (root / "sparse" / f"T{tags}.json").write_text(json.dumps(acc, indent=1))
         print(json.dumps({k: acc[k] for k in ("all", "by_src", "by_range") if k in acc}, indent=1))
+
+    if a.oak_dense:
+        add = []
+        for k in range(F):
+            o = oak_grid_points(Tcam[k], Kcam, V, {c: z for (kk, c), z in oak_depth.items() if kk == k}, valid, a.oak_dense)
+            add.append({**o, "k": np.full(len(o["z"]), k), "src": np.full(len(o["z"]), SRC["oak"]), "n": np.ones(len(o["z"]), int)})
+        sp = {key: np.concatenate([sp[key]] + [x[key] for x in add]) for key in sp}
+        print(f"oak-dense: +{sum(len(x['z']) for x in add)} points")
+        tags += f"_od{a.oak_dense}"
 
     for variant in a.densify:
         out = root / "out" / f"T_{variant}_{a.model}{tags}"

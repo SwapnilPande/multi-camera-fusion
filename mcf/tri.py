@@ -403,6 +403,29 @@ def merge(obs, tol):
     return out, int((~ok).sum())
 
 
+def oak_grid_points(Tk, Kcam, V, oak_imgs, valid, step=8, min_range=0.3, max_depth=6.0):
+    """OAK sensor depth on a pixel grid (OAK pose = this frame's, wobble-corrected) -> z in every view it lands in.
+    Tk (C,4,4) one frame's cameras, oak_imgs {camera index: z image}. Returns c, u, v, z, sig (sig as OAK points)."""
+    out = {k: [] for k in ("c", "u", "v", "z", "sig")}
+    for c, z in oak_imgs.items():
+        h, w = z.shape
+        vv, uu = np.mgrid[step // 2:h:step, step // 2:w:step]
+        uv = np.stack([uu.ravel(), vv.ravel()], 1).astype(float)
+        d = lookup_depth(z, uv)
+        ok = (d > min_range) & (d < max_depth)
+        P = to_world(np.repeat(Tk[c][None], ok.sum(), 0), rays(np.repeat(Kcam[c][None], ok.sum(), 0), uv[ok]) * d[ok, None])
+        for j in range(V):
+            uvj, zj = project(np.repeat(Kcam[j][None], len(P), 0), to_cam(np.repeat(Tk[j][None], len(P), 0), P))
+            hj, wj = valid[j].shape
+            ui, vi = np.round(uvj[:, 0]).astype(int), np.round(uvj[:, 1]).astype(int)
+            ins = (zj > min_range) & (ui >= 0) & (ui < wj) & (vi >= 0) & (vi < hj)
+            ins[ins] = valid[j][vi[ins], ui[ins]]
+            for k, val in (("c", np.full(ins.sum(), j)), ("u", uvj[ins, 0]), ("v", uvj[ins, 1]), ("z", zj[ins]),
+                           ("sig", 0.01 + 0.01 * zj[ins])):
+                out[k].append(val)
+    return {k: np.concatenate(v) if v else np.zeros(0) for k, v in out.items()}
+
+
 def spread_to_siblings(obs, Kcam, R_fv, fe_of, valid, is_view):
     """Copy each view point into the other views of its fisheye (same centre: a rotation)."""
     V = len(R_fv)
