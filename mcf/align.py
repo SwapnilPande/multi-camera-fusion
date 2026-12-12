@@ -92,8 +92,10 @@ def fit_floor(points, max_height=0.25, iters=300, tol=0.02, rng=np.random.defaul
 
 
 def solve_scales(items, anchors, floor=None, prior=None, iters=6, n_samples=1500,
-                 w_anchor=1.0, w_overlap=0.5, w_floor=0.3, w_prior=(0.05, 0.5, 0.5), huber=0.05):
+                 w_anchor=1.0, w_overlap=0.5, w_floor=0.3, w_prior=(0.05, 0.5, 0.5), huber=0.05, extra=()):
     """items: [Item] predicted views; anchors: [(cam, z-depth m)] OAK sensor depth (trusted, scale fixed).
+    extra: fixed rows from outside (sparse matches, mcf/match_align.py): (i, x, y, t, w) for log s_i(x, y) = t,
+    or (i, xi, yi, j, xj, yj, t, w) for log s_i(xi, yi) - log s_j(xj, yj) = t; w per row.
     Returns params (V, 3)."""
     V = len(items)
     p = np.zeros((V, NP)) if prior is None else prior.copy()
@@ -194,6 +196,15 @@ def solve_scales(items, anchors, floor=None, prior=None, iters=6, n_samples=1500
             # linearised: log s_i - log s_j = li - t, with t = log z_ij(current) - log d_j
             add([i * NP, i * NP + 1, i * NP + 2, j * NP, j * NP + 1, j * NP + 2],
                 [one, xi, yi, -one, -xj, -yj], li - t, np.full(len(t), w_overlap))
+        for r in extra:
+            i, xi, yi = r[:3]
+            one = np.ones_like(xi)
+            if len(r) == 5:
+                add([i * NP, i * NP + 1, i * NP + 2], [one, xi, yi], r[3], r[4])
+            else:
+                j, xj, yj, t, w = r[3:]
+                add([i * NP, i * NP + 1, i * NP + 2, j * NP, j * NP + 1, j * NP + 2],
+                    [one, xi, yi, -one, -xj, -yj], t, w)
         for i in range(V):
             for k in range(NP):
                 H[i * NP + k, i * NP + k] += w_prior[k] * 1e3 / V
