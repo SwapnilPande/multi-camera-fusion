@@ -1,7 +1,7 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from mcf.bundle import (Corr, Odom, Problem, Rig, State, apply, linearize, make_anchors, make_floor, make_overlaps, norm_xy,
+from mcf.bundle import (Corr, Epi, Odom, Problem, Rig, State, apply, linearize, make_anchors, make_floor, make_overlaps, norm_xy,
                         rays, solve, FloorObs)
 from mcf.camera import Pinhole, se3, upright_frame
 from mcf.views import rig_views
@@ -71,6 +71,14 @@ def true_matches(rig, cams, truth, depth, pred):
     return Corr.cat(out)
 
 
+def epi_rows(rig, m):
+    """Same-frame matches as unit-ray epipolar rows."""
+    s = m.select(m.fa == m.fb)
+    ub = rays(rig, s.cb, s.uvb)
+    return Epi(s.fa, s.ca, s.cb, s.ray / np.linalg.norm(s.ray, axis=1, keepdims=True),
+               ub / np.linalg.norm(ub, axis=1, keepdims=True), np.full(len(s), 200.0))
+
+
 def test_jacobian_matches_finite_differences():
     rig, cams, truth, depth, pred, _ = scene()
     st = truth.copy()
@@ -86,8 +94,10 @@ def test_jacobian_matches_finite_differences():
     O = truth.W.copy()
     O[:, :3, 3] *= 1.1
     ov = make_overlaps(rig, st, 1, pred[1], [c.valid for c in cams[:-1]], 0.05, step=8, n_max=300)
-    pb = Problem(rig, truth, matches=m, anchors=a, overlaps=ov, floor=fl, plane=plane, odom=Odom(O, np.full(F - 1, 0.07)))
+    pb = Problem(rig, truth, matches=m, anchors=a, overlaps=ov, floor=fl, plane=plane, odom=Odom(O, np.full(F - 1, 0.07)),
+                 epi=epi_rows(rig, m))
     r0, _, J, seg, L = linearize(st, pb)
+    assert seg["epi"][1][0] > 50
     assert seg["overlap"][1][0] > 50
     s0, shape = seg["floor"]
     assert (r0[s0:s0 + shape[0]] != 0).all()
@@ -117,7 +127,7 @@ def test_recovers_scales_wobble_and_odom_scale():
     st = ref.copy()
     st.W = O.copy()
     plane = (np.array([0, 0, 1.0]), 0.0)
-    pb = Problem(rig, ref, matches=m, plane=plane, odom=Odom(O))
+    pb = Problem(rig, ref, matches=m, plane=plane, odom=Odom(O), epi=epi_rows(rig, m))
     for _ in range(3):  # anchors/floor re-assigned at the current estimate, as run_c does
         pb.anchors = Corr.cat([make_anchors(rig, st, f, 0, depth[f][-1], pred[f], [c_.valid for c_ in cams[:-1]], 0.03)
                                for f in range(F)])

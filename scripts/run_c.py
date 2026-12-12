@@ -22,7 +22,7 @@ from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcf.bundle import (Corr, FloorObs, Odom, Problem, Rig, Sigmas, State, cam_T, linearize, log_grad,  # noqa: E402
+from mcf.bundle import (Corr, Epi, FloorObs, Odom, Problem, Rig, Sigmas, State, cam_T, linearize, log_grad,  # noqa: E402
                         make_anchors, make_floor, make_overlaps, norm_xy, rays, residual_stats, solve)
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
 from mcf.views import clip_views  # noqa: E402
@@ -96,12 +96,15 @@ def load_pred(clip, model, i):
     return np.load(clip.root / "pred" / model / f"{i:06d}.npz")["views"].astype(np.float32)
 
 
-def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0, max_matches=None):
-    """CLIP/matches/matches.npz -> Corr rows (source = the side with depth; OAK sensor depth preferred)."""
+def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0, max_matches=None, max_epi=0,
+                 same_frame_px=True):
+    """CLIP/matches/matches.npz -> (Corr rows (source = the side with depth; OAK sensor depth preferred), Epi rows
+    for same-frame matches or None). same_frame_px=False: same-frame Corr rows keep only their depth term (the
+    depth-free Epi rows carry their geometry)."""
     p = clip.root / "matches" / "matches.npz"
     if not p.exists():
         print("no matches at", p)
-        return None
+        return None, None
     m = np.load(p)
     names = [v.name for _, v in flat] + oaks
     cmap = np.array([names.index(n) if n in names else -1 for n in m["cams"]])
@@ -110,6 +113,7 @@ def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0, max
     fb = np.array([fmap.get(i, -1) for i in m["fb"]])
     ca, cb = cmap[m["ca"]], cmap[m["cb"]]
     keep = (fa >= 0) & (fb >= 0) & (ca >= 0) & (cb >= 0)
+    epi = make_epi(rig, st, sg, fa, ca, cb, m["uva"], m["uvb"], keep & (fa == fb), max_epi) if max_epi else None
     if max_matches and keep.sum() > max_matches:  # uniform subsample (memory)
         keep[np.random.default_rng(0).permutation(np.nonzero(keep)[0])[max_matches:]] = False
     fa, fb, ca, cb, uva, uvb = fa[keep], fb[keep], ca[keep], cb[keep], m["uva"][keep], m["uvb"][keep]
@@ -143,7 +147,23 @@ def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0, max
     r = linearize(st, Problem(rig, st, matches=c, sg=sg), jac=False)[0][:3 * len(c)].reshape(-1, 3)
     inl = np.linalg.norm(r[:, :2], axis=1) * sg.px < gate_px
     print(f"matches: {len(m['fa'])} stored, {len(c)} with depth, {inl.sum()} within {gate_px:.0f} px at init")
-    return c.select(inl)
+    c = c.select(inl)
+    if epi is not None and not same_frame_px:
+        c.wpx = np.where(c.fa == c.fb, 0.0, c.wpx)
+    return c, epi
+
+
+def make_epi(rig, st, sg, f, ca, cb, uva, uvb, sel, n_max, gate_rad=0.05):
+    """Same-frame matches -> depth-free epipolar rows (unit rays), subsampled, gated at the initial state."""
+    idx = np.nonzero(sel)[0]
+    if len(idx) > n_max:
+        idx = np.sort(np.random.default_rng(1).choice(idx, n_max, replace=False))
+    unit = lambda c, uv: (lambda r: r / np.linalg.norm(r, axis=1, keepdims=True))(rays(rig, c, uv.astype(float)))
+    e = Epi(f[idx], ca[idx], cb[idx], unit(ca[idx], uva[idx]), unit(cb[idx], uvb[idx]), np.full(len(idx), 1 / sg.epi))
+    r = linearize(st, Problem(rig, st, epi=e, sg=sg), jac=False)[0][:len(e)] * sg.epi
+    print(f"epipolar: {sel.sum()} same-frame matches, {len(e)} sampled, {(np.abs(r) < gate_rad).sum()} within "
+          f"{np.degrees(gate_rad):.1f} deg at init")
+    return e.select(np.abs(r) < gate_rad)
 
 
 def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor, n_overlap, chair):
@@ -202,6 +222,8 @@ def main():
     ap.add_argument("--anchors-per-frame", type=int, default=3000)
     ap.add_argument("--overlaps-per-frame", type=int, default=3000, help="dense cross-fisheye depth rows (0 = off)")
     ap.add_argument("--max-matches", type=int, default=400000)
+    ap.add_argument("--max-epi", type=int, default=300000, help="depth-free same-frame epipolar rows (0 = off)")
+    ap.add_argument("--same-frame-px", action="store_true", help="keep the depth-lifted reprojection of same-frame matches")
     ap.add_argument("--fe-trans", action="store_true", help="also refine fisheye mount translations")
     ap.add_argument("--prior-rows", type=float, default=Sigmas.prior_rows, help="mount prior row normalisation (0 = off)")
     ap.add_argument("--tag", default="", help="suffix for the output dir")
@@ -220,7 +242,8 @@ def main():
     pb = Problem(rig, ref, plane=plane, sg=sg, fe_trans=a.fe_trans, odom=Odom(odometry(clip, frames, a.perturbed),
                                                          None if a.no_gyro else gyro_dyaw(clip, frames)))
     if not a.no_matches:
-        pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st, a.gate_px, a.max_matches)
+        pb.matches, pb.epi = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st, a.gate_px, a.max_matches,
+                                          a.max_epi, a.same_frame_px)
     for it in range(a.outer):
         pb.anchors, pb.floor, pb.overlaps = build_obs(clip, a.model, frames, rig, oaks, st, plane, sg,
                                                       a.anchors_per_frame // max(1, len(oaks)), a.overlaps_per_frame, chair)
@@ -231,7 +254,7 @@ def main():
         print(f"  odom scale {np.exp(st.k):.4f}, mean OAK correction "
               f"{np.mean([rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames)) for j in range(len(oaks))] or [0]):.2f} deg", flush=True)
 
-    tags = "".join(["_pert" if a.perturbed else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noinit" if a.no_init else "",
+    tags = "".join(["_pert" if a.perturbed else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noepi" if not a.max_epi else "", "_noinit" if a.no_init else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout), a.tag])
     out = Path(a.clip) / "out" / f"C_{a.model}{tags}"
     out.mkdir(parents=True, exist_ok=True)

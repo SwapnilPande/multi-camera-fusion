@@ -13,6 +13,8 @@ Residuals, whitened by their sigma:
   corr   a point of camera a (its scaled mono depth, or OAK sensor depth) moved into camera b: reprojection
          (px; feature matches only) and log z vs camera b's scaled depth (matches, dense OAK anchors, and dense
          same-frame overlaps between views of different fisheyes)
+  epi    same-frame matches as rays only (no depth): sine of ray b's angle off the epipolar plane of ray a; fixes
+         the relative rotation of the cameras without mono-depth bias
   floor  log depth vs the ray's intersection with the floor plane, fixed in base_link (a point-to-plane distance
          would reward shrinking a camera's depths while lowering its mount onto the floor)
   odom   relative pose of consecutive frames (translation x e^k); gyro yaw increment
@@ -86,6 +88,24 @@ class Corr:
 
 
 @dataclass
+class Epi:
+    """Same-frame match as two unit rays (camera frames): depth-free epipolar row, constrains the two cameras'
+    relative rotation (and baseline direction) only. w: 1/sigma (rad)."""
+    f: np.ndarray
+    ca: np.ndarray
+    cb: np.ndarray
+    ua: np.ndarray
+    ub: np.ndarray
+    w: np.ndarray
+
+    def __len__(self):
+        return len(self.f)
+
+    def select(self, m):
+        return Epi(*[getattr(self, k)[m] for k in self.__dataclass_fields__])
+
+
+@dataclass
 class FloorObs:
     f: np.ndarray
     c: np.ndarray
@@ -103,6 +123,7 @@ class FloorObs:
 class Sigmas:
     px: float = 1.0
     logd: float = 0.05  # match log-depth consistency
+    epi: float = 0.005  # rad, same-frame epipolar (ray off the epipolar plane)
     anchor: float = 0.05  # OAK depth vs scaled view depth (log)
     overlap: float = 0.02  # scaled view depth vs another fisheye's scaled view depth (log), dense
     floor: float = 0.05  # log depth
@@ -303,6 +324,40 @@ def _floor(S, st, rig, L, fl, plane, robust, jac):
         S.jac(rows, L.scale(fl.f, fl.c), -w[:, None, None] * basis(fl.x)[:, None, :])
 
 
+def _epi_r(Ra, ta, Rb, tb, ua, ub):
+    """sin of the angle between ray b and the epipolar plane of ray a (base frame), and |n| / |baseline|."""
+    ra, rb = mv(Ra, ua), mv(Rb, ub)
+    b = ta - tb
+    n = np.cross(b, ra)
+    nn = np.linalg.norm(n, axis=1)
+    return np.einsum("ni,ni->n", rb, n) / np.maximum(nn, 1e-9), nn / np.maximum(np.linalg.norm(b, axis=1), 1e-9)
+
+
+def _epi(S, st, rig, L, e, robust, jac, h=1e-6):
+    if len(e) == 0:
+        return
+    Ra, ta = cam_T(st, rig, e.f, e.ca)
+    Rb, tb = cam_T(st, rig, e.f, e.cb)
+    r0, sn = _epi_r(Ra, ta, Rb, tb, e.ua, e.ub)
+    w = e.w * (sn > 0.05)  # ray a nearly along the baseline: no epipolar plane
+    rows = S.res((r0 * w)[:, None], robust, "epi")
+    if not jac:
+        return
+    for side, c in ((0, e.ca), (1, e.cb)):  # central differences in the solver's own perturbation (rot left, trans add)
+        Jx = np.zeros((len(e), 1, 6))
+        for k in range(6):
+            d = np.zeros(3)
+            d[k % 3] = h
+            args = []
+            for sgn in (1, -1):
+                R_, t_ = [Ra, Rb][side], [ta, tb][side]
+                R2, t2 = (expm(sgn * d) @ R_, t_) if k < 3 else (R_, t_ + sgn * d)
+                A = (R2, t2, Rb, tb) if side == 0 else (Ra, ta, R2, t2)
+                args.append(_epi_r(*A, e.ua, e.ub)[0])
+            Jx[:, 0, k] = (args[0] - args[1]) / (2 * h) * w
+        S.jac(rows, L.mount(e.f, c, rig.fe_of), Jx)
+
+
 def _odom(S, st, L, od, sg, jac):
     F = len(st.W)
     if od is None or F < 2:
@@ -404,6 +459,7 @@ class Problem:
     anchors: Corr | None = None
     overlaps: Corr | None = None
     floor: FloorObs | None = None
+    epi: Epi | None = None
     plane: tuple | None = None  # (n, d) in base_link
     odom: Odom | None = None
     sg: Sigmas = field(default_factory=Sigmas)
@@ -422,6 +478,8 @@ def linearize(st, pb, jac=True):
         _corr(S, st, pb.rig, L, pb.overlaps, rb, "overlap", jac)
     if pb.plane is not None:
         _floor(S, st, pb.rig, L, pb.floor, pb.plane, rb, jac)
+    if pb.epi is not None:
+        _epi(S, st, pb.rig, L, pb.epi, rb, jac)
     _odom(S, st, L, pb.odom, pb.sg, jac)
     fe_w = np.sqrt(np.maximum(1.0, fe_rows(pb) / pb.sg.prior_rows)) if pb.sg.prior_rows else None
     _priors(S, st, pb.ref, L, pb.sg, rb, jac, fe_w)
