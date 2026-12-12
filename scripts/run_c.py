@@ -22,7 +22,7 @@ from scipy.spatial.transform import Rotation
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcf.bundle import (Corr, FloorObs, Odom, Problem, Rig, Sigmas, State, cam_T, linearize, log_grad,  # noqa: E402
-                        make_anchors, make_floor, norm_xy, rays, residual_stats, solve)
+                        make_anchors, make_floor, make_overlaps, norm_xy, rays, residual_stats, solve)
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
 from mcf.views import clip_views  # noqa: E402
 from run_a import clip_floor  # noqa: E402
@@ -133,8 +133,8 @@ def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0, max
     return c.select(inl)
 
 
-def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor):
-    anchors, floor = [], []
+def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor, n_overlap):
+    anchors, floor, overlaps = [], [], []
     for k, i in enumerate(frames):
         pred, fr = load_pred(clip, model, i), clip[i]
         valid = pred > 0.05
@@ -149,8 +149,11 @@ def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor):
                 floor.append(make_floor(rig, st, k, rig.V + j, z, (z > 0.1) & (z < 6), plane, sg.floor, step=8))
         if plane is not None:
             floor += [make_floor(rig, st, k, c, pred[c], valid[c], plane, sg.floor) for c in range(rig.V)]
-    floor = [f for f in floor if f is not None]
-    return (Corr.cat(anchors) if anchors else None), (FloorObs.cat(floor) if floor else None)
+        if n_overlap:
+            overlaps.append(make_overlaps(rig, st, k, pred, valid, sg.overlap, n_max=n_overlap))
+    floor, overlaps = [f for f in floor if f is not None], [o for o in overlaps if o is not None]
+    return ((Corr.cat(anchors) if anchors else None), (FloorObs.cat(floor) if floor else None),
+            (Corr.cat(overlaps) if overlaps else None))
 
 
 def gyro_dyaw(clip, frames):
@@ -179,6 +182,7 @@ def main():
     ap.add_argument("--outer", type=int, default=3, help="re-assign anchors/floor this many times")
     ap.add_argument("--iters", type=int, default=15)
     ap.add_argument("--anchors-per-frame", type=int, default=3000)
+    ap.add_argument("--overlaps-per-frame", type=int, default=3000, help="dense cross-fisheye depth rows (0 = off)")
     ap.add_argument("--max-matches", type=int, default=400000)
     ap.add_argument("--fe-trans", action="store_true", help="also refine fisheye mount translations")
     ap.add_argument("--gate-px", type=float, default=40.0, help="drop matches off by more than this at the initial state")
@@ -197,15 +201,16 @@ def main():
     if not a.no_matches:
         pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st, a.gate_px, a.max_matches)
     for it in range(a.outer):
-        pb.anchors, pb.floor = build_obs(clip, a.model, frames, rig, oaks, st, plane, sg,
-                                         a.anchors_per_frame // max(1, len(oaks)))
+        pb.anchors, pb.floor, pb.overlaps = build_obs(clip, a.model, frames, rig, oaks, st, plane, sg,
+                                                      a.anchors_per_frame // max(1, len(oaks)), a.overlaps_per_frame)
         print(f"outer {it}: {0 if pb.anchors is None else len(pb.anchors)} anchors, "
+              f"{0 if pb.overlaps is None else len(pb.overlaps)} overlaps, "
               f"{0 if pb.floor is None else len(pb.floor.f)} floor points", flush=True)
         st = solve(st, pb, iters=a.iters)
         print(f"  odom scale {np.exp(st.k):.4f}, mean OAK correction "
               f"{np.mean([rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames)) for j in range(len(oaks))] or [0]):.2f} deg", flush=True)
 
-    tags = "".join(["_pert" if a.perturbed else "", "_nomatch" if a.no_matches else "", "_noinit" if a.no_init else "",
+    tags = "".join(["_pert" if a.perturbed else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noinit" if a.no_init else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     out = Path(a.clip) / "out" / f"C_{a.model}{tags}"
     out.mkdir(parents=True, exist_ok=True)

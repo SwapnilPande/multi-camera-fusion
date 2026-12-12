@@ -11,7 +11,8 @@ Every SE(3) T = [R, t] is perturbed as [Exp(w) R, t + d] (rotation about its own
 
 Residuals, whitened by their sigma:
   corr   a point of camera a (its scaled mono depth, or OAK sensor depth) moved into camera b: reprojection
-         (px; feature matches only) and log z vs camera b's scaled depth (matches and dense OAK anchors)
+         (px; feature matches only) and log z vs camera b's scaled depth (matches, dense OAK anchors, and dense
+         same-frame overlaps between views of different fisheyes)
   floor  log depth vs the ray's intersection with the floor plane, fixed in base_link (a point-to-plane distance
          would reward shrinking a camera's depths while lowering its mount onto the floor)
   odom   relative pose of consecutive frames (translation x e^k); gyro yaw increment
@@ -102,6 +103,7 @@ class Sigmas:
     px: float = 1.0
     logd: float = 0.05  # match log-depth consistency
     anchor: float = 0.05  # OAK depth vs scaled view depth (log)
+    overlap: float = 0.05  # scaled view depth vs another fisheye's scaled view depth (log), dense
     floor: float = 0.05  # log depth
     robust: float = 2.0  # Cauchy scale, in sigmas
     fe_rot: float = 1.5  # deg
@@ -384,6 +386,7 @@ class Problem:
     ref: State  # nominal mounts / recorded OAK poses (prior centres)
     matches: Corr | None = None
     anchors: Corr | None = None
+    overlaps: Corr | None = None
     floor: FloorObs | None = None
     plane: tuple | None = None  # (n, d) in base_link
     odom: Odom | None = None
@@ -399,6 +402,8 @@ def linearize(st, pb, jac=True):
         _corr(S, st, pb.rig, L, pb.matches, rb, "match", jac)
     if pb.anchors is not None:
         _corr(S, st, pb.rig, L, pb.anchors, rb, "anchor", jac)
+    if pb.overlaps is not None:
+        _corr(S, st, pb.rig, L, pb.overlaps, rb, "overlap", jac)
     if pb.plane is not None:
         _floor(S, st, pb.rig, L, pb.floor, pb.plane, rb, jac)
     _odom(S, st, L, pb.odom, pb.sg, jac)
@@ -546,6 +551,43 @@ def make_anchors(rig, st, f, o, z_oak, preds, valid, sigma, step=4, n_max=1500, 
         return None
     a = Corr.cat(out)
     return a.select(rng.choice(len(a), n_max, replace=False)) if len(a) > n_max else a
+
+
+def make_overlaps(rig, st, f, preds, valid, sigma, step=16, n_max=3000, rng=np.random.default_rng(0)):
+    """Dense same-frame overlaps: grid pixels of each view, lifted with its current scaled depth, compared in depth
+    with every view of another fisheye they land in (depth-only Corr rows, as approach A's cross-view term)."""
+    out = []
+    for ca in range(rig.V):
+        h, w = preds[ca].shape
+        u, v = grid(h, w, step)
+        d = preds[ca][v, u].astype(float)
+        ok = valid[ca][v, u] & (d > 0.3) & (d < 20)
+        uv_a = np.c_[u[ok], v[ok]].astype(float)
+        d = d[ok]
+        xa = norm_xy(rig, np.full(len(d), ca), uv_a)
+        P = lift(rig, st, f, ca, uv_a, d * np.exp(logscale(st, rig, np.full(len(d), f), np.full(len(d), ca), xa)))
+        for cb in np.nonzero(rig.fe_of != rig.fe_of[ca])[0]:
+            uv, zz = project(rig, st, f, cb, P)
+            W, H = rig.size[cb]
+            ui, vi = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+            ins = (zz > 0.1) & (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+            ins[ins] &= valid[cb][vi[ins], ui[ins]]
+            if ins.sum() < 20:
+                continue
+            ui, vi = ui[ins], vi[ins]
+            g = log_grad(preds[cb], ui, vi)
+            keep = np.isfinite(g).all(1) & (np.abs(g).max(1) < 0.03)  # skip depth edges
+            sel = np.nonzero(ins)[0][keep]
+            ui, vi, g = ui[keep], vi[keep], g[keep]
+            n = len(ui)
+            uvb = np.c_[ui, vi].astype(float)
+            out.append(Corr(np.full(n, f), np.full(n, ca), rays(rig, np.full(n, ca), uv_a[sel]), d[sel], xa[sel],
+                            np.full(n, f), np.full(n, cb), uvb, preds[cb][vi, ui].astype(float),
+                            norm_xy(rig, np.full(n, cb), uvb), np.zeros(n), np.full(n, 1 / sigma), g))
+    if not out:
+        return None
+    o = Corr.cat(out)
+    return o.select(rng.choice(len(o), n_max, replace=False)) if len(o) > n_max else o
 
 
 def make_floor(rig, st, f, c, depth, valid, plane, sigma, step=24, tol=0.1):

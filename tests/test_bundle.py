@@ -1,7 +1,7 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from mcf.bundle import (Corr, Odom, Problem, Rig, State, apply, linearize, make_anchors, make_floor, norm_xy,
+from mcf.bundle import (Corr, Odom, Problem, Rig, State, apply, linearize, make_anchors, make_floor, make_overlaps, norm_xy,
                         rays, solve, FloorObs)
 from mcf.camera import Pinhole, se3, upright_frame
 from mcf.views import rig_views
@@ -85,8 +85,10 @@ def test_jacobian_matches_finite_differences():
     a = make_anchors(rig, st, 1, 0, depth[1][-1], pred[1], [c.valid for c in cams[:-1]], 0.03)
     O = truth.W.copy()
     O[:, :3, 3] *= 1.1
-    pb = Problem(rig, truth, matches=m, anchors=a, floor=fl, plane=plane, odom=Odom(O, np.full(F - 1, 0.07)))
+    ov = make_overlaps(rig, st, 1, pred[1], [c.valid for c in cams[:-1]], 0.05, step=8, n_max=300)
+    pb = Problem(rig, truth, matches=m, anchors=a, overlaps=ov, floor=fl, plane=plane, odom=Odom(O, np.full(F - 1, 0.07)))
     r0, _, J, seg, L = linearize(st, pb)
+    assert seg["overlap"][1][0] > 50
     s0, shape = seg["floor"]
     assert (r0[s0:s0 + shape[0]] != 0).all()
     J = J.toarray()
