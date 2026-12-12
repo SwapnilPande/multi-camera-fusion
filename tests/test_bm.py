@@ -36,3 +36,5 @@ def test_depth_splat_and_gate():
     assert (d[5:7, 10:12] > 0).all() and (d > 0).sum() == 4  # both floor to the same 2x2 block
     ref = np.full((20, 40), 2.0, np.float32)
     assert sp.gate(0, 1, ref, 0.1) == 2 and len(sp.z) == 2
+    sp.z = sp.z * 1.5  # a reference with the wrong scale still keeps points that agree with its shape
+    assert sp.gate(0, 1, ref, 0.1, min_pts=2) == 2

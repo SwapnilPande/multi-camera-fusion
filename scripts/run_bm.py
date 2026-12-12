@@ -132,15 +132,27 @@ class Sparse:
     def counts(self):
         return {"tri": int((self.src == 0).sum()), "oak": int((self.src == 1).sum())}
 
-    def gate(self, f, c, ref, tol):
-        """Drop frame f / view c points whose depth is off the reference (H,W) depth by more than tol in |log|."""
+    def gate(self, f, c, ref, tol, min_pts=20):
+        """Drop frame f / view c points whose log depth ratio to the reference (H,W) depth is more than tol from the
+        view's median ratio (the reference's scale may be off; its shape is trusted)."""
         s = np.nonzero((self.f == f) & (self.c == c))[0]
         u = np.clip(np.round(self.u[s]).astype(int), 0, ref.shape[1] - 1)
         v = np.clip(np.round(self.v[s]).astype(int), 0, ref.shape[0] - 1)
         r = ref[v, u]
-        bad = s[~((r > 0) & (np.abs(np.log(self.z[s] / np.maximum(r, 1e-6))) < tol))]
+        lr = np.log(self.z[s] / np.maximum(r, 1e-6))
+        off = np.median(lr[r > 0]) if (r > 0).sum() >= min_pts else 0.0
+        bad = s[~((r > 0) & (np.abs(lr - off) < tol))]
         self.select(np.isin(np.arange(len(self.z)), bad, invert=True))
         return len(s) - len(bad)
+
+    def scale(self, f, c, depth, min_pts=20):
+        """exp(median log(z / depth)) at frame f / view c's points, 1 if fewer than min_pts land on depth > 0."""
+        s = (self.f == f) & (self.c == c)
+        u = np.clip(np.round(self.u[s]).astype(int), 0, depth.shape[1] - 1)
+        v = np.clip(np.round(self.v[s]).astype(int), 0, depth.shape[0] - 1)
+        d = depth[v, u].astype(np.float64)
+        ok = d > 0
+        return float(np.exp(np.median(np.log(self.z[s][ok] / d[ok])))) if ok.sum() >= min_pts else 1.0
 
     def select(self, keep):
         for k in ("f", "c", "u", "v", "z", "src"):
@@ -172,6 +184,29 @@ def recorded_T(clip, flat):
             return posed(v, fr.cams[n].base_from_optical).base_from_optical
         return fr.cams[name].base_from_optical
     return T
+
+
+def make_cam_T(clip, flat, pose_src=None, mounts=None):
+    """cam_T(j, c, name): base_from_optical of view c (< V) / OAK `name` at frame j, from the method dir pose_src
+    (view_T, oak_T_<oak>) if given, else from `mounts` {fisheye: base_from_optical}, else as recorded."""
+    V, rec, mounts = len(flat), recorded_T(clip, flat), {} if mounts is None else mounts
+
+    @functools.lru_cache(maxsize=8)
+    def poses_of(j):
+        r = np.load(pose_src / f"{j:06d}.npz")
+        return {k: r[k] for k in r.files if k == "view_T" or k.startswith("oak_T_")}
+
+    def cam_T(j, c, name):
+        if pose_src is not None:
+            r = poses_of(j)
+            if c < V:
+                return r["view_T"][c]
+            if f"oak_T_{name}" in r:
+                return r[f"oak_T_{name}"]
+        if c < V and flat[c][0] in mounts:
+            return mounts[flat[c][0]] @ flat[c][1].optical_from_view
+        return rec(j, c, name)
+    return cam_T
 
 
 def odom(clip, i):
@@ -277,6 +312,8 @@ def main():
     ap.add_argument("--gate", type=float, default=0.0,
                     help="two passes: drop sparse points off the no-sparse pass by more than this |log| (0 = off)")
     ap.add_argument("--calib", type=int, default=0, help="estimate fisheye mounts with MapAnything on N frames first")
+    ap.add_argument("--post-scale", action="store_true",
+                    help="rescale each output view by the median ratio of its sparse points to it")
     ap.add_argument("--poses-from", default=None, help="method under CLIP/out whose view_T / oak_T_* are the given poses")
     ap.add_argument("--oak-pose", choices=["free", "given"], default="given")
     ap.add_argument("--view-pose", choices=["given", "pred"], default="given",
@@ -301,6 +338,7 @@ def main():
                     "".join(f"_free-{o.split('_')[0]}" for o in a.free_oak if a.oak_pose == "given"),
                     f"_past{a.past}" if a.past else "", "" if a.long == 518 else f"_L{a.long}",
                     f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", f"_cal{a.calib}" if a.calib else "",
+                    "_ps" if a.post_scale else "",
                     "_vpred" if a.view_pose == "pred" else "", "_pert" if a.perturbed else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     out = Path(a.clip) / "out" / f"BM_mapanything{tags}"
@@ -310,26 +348,8 @@ def main():
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
     nv, V = (len(views[flat[0][0]]) if flat else 1), len(flat)
     masks = masks_for(a.clip, flat)
-    pose_src = Path(a.clip) / "out" / a.poses_from if a.poses_from else None
-    mounts = {}  # fisheye -> base_from_optical from --calib
-    rec = recorded_T(clip, flat)
-
-    @functools.lru_cache(maxsize=8)
-    def poses_of(j):
-        r = np.load(pose_src / f"{j:06d}.npz")
-        return {k: r[k] for k in r.files if k == "view_T" or k.startswith("oak_T_")}
-
-    def cam_T(j, c, name):
-        """base_from_optical of view c (< V) / OAK `name` at frame j: --poses-from, else --calib mounts, else recorded."""
-        if pose_src is not None:
-            r = poses_of(j)
-            if c < V:
-                return r["view_T"][c]
-            if f"oak_T_{name}" in r:
-                return r[f"oak_T_{name}"]
-        if c < V and flat[c][0] in mounts:
-            return mounts[flat[c][0]] @ flat[c][1].optical_from_view
-        return rec(j, c, name)
+    mounts = {}  # fisheye -> base_from_optical from --calib (filled in below)
+    cam_T = make_cam_T(clip, flat, Path(a.clip) / "out" / a.poses_from if a.poses_from else None, mounts)
 
     def views_of(j, world_from_base, holdout):
         """frame_views of frame j (OAK inputs masked and at the view size), placed by cam_T."""
@@ -344,11 +364,12 @@ def main():
     model = PD.load_mapanything()
     if a.calib:
         cal = np.linspace(0, len(clip) - 1, a.calib).round().astype(int)
-        mounts, spread = calibrate(model, [[(x, j, k) for k, x in enumerate(views_of(j, np.eye(4), a.holdout))]
+        cal_mounts, spread = calibrate(model, [[(x, j, k) for k, x in enumerate(views_of(j, np.eye(4), a.holdout))]
                                            for j in cal], flat, V,
                                   {n: clip[0].cams[n].base_from_optical for n in views}, a)
+        mounts.update(cal_mounts)  # cam_T reads this dict
         (out / "mounts.json").write_text(json.dumps({"frames": cal.tolist(), "spread_deg": spread,
-                                                      "mounts": {n: M.tolist() for n, M in mounts.items()}}, indent=1))
+                                                      "mounts": {n: M.tolist() for n, M in cal_mounts.items()}}, indent=1))
         print("calibrated mounts, spread deg:", {n[8:]: round(x, 2) for n, x in spread.items()}, flush=True)
     sp = (Sparse.from_t(a.t_sparse) if a.t_sparse else
           Sparse(clip, flat, kinds, a.holdout, masks, cam_T) if kinds else None)
@@ -393,7 +414,8 @@ def main():
                 oak_T[f"oak_T_{x[0]}"] = c2w[q] if (x[0] in free and c2w is not None) else x[3]
                 oak_T[f"oak_depth_{x[0]}"] = np.nan_to_num(d, nan=0, posinf=0, neginf=0).astype(np.float16)
             else:
-                depth[k] = np.nan_to_num(d, nan=0, posinf=0, neginf=0)
+                d = np.nan_to_num(d, nan=0, posinf=0, neginf=0)
+                depth[k] = d * (sp.scale(i, k, d) if (a.post_scale and sp is not None) else 1.0)
         np.savez_compressed(out / f"{i:06d}.npz", views=depth, view_T=pred if a.view_pose == "pred" else given,
                             view_T_pred=pred, **oak_T)
         nsp = int(sum((sd[q] > 0).sum() for q, (x, _, _) in enumerate(items) if not x[5]) / 4)

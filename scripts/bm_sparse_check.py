@@ -12,7 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evaluate import view_gt  # noqa: E402
-from run_bm import Sparse, masks_for  # noqa: E402
+from run_bm import Sparse, make_cam_T, masks_for  # noqa: E402
 
 from mcf.dataset import FISHEYES, Clip  # noqa: E402
 from mcf.views import clip_views  # noqa: E402
@@ -52,6 +52,7 @@ def main():
     ap.add_argument("--min-angle", type=float, default=2.0)
     ap.add_argument("--max-gap", type=float, default=0.03)
     ap.add_argument("--no-temporal", action="store_true")
+    ap.add_argument("--poses-from", default=None, help="method under CLIP/out whose view_T / oak_T_* place the cameras")
     ap.add_argument("--gate-ref", default=None, help="method under CLIP/out: drop points off its depth by > --gate")
     ap.add_argument("--gate", type=float, default=0.15)
     a = ap.parse_args()
@@ -60,7 +61,8 @@ def main():
     views = clip_views(clip)
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
     sp = Sparse.from_t(a.t_sparse) if a.t_sparse else Sparse(
-        clip, flat, a.sparse.split(","), [], masks_for(a.clip, flat), min_conf=a.min_conf, min_angle=a.min_angle, max_gap=a.max_gap,
+        clip, flat, a.sparse.split(","), [], masks_for(a.clip, flat),
+        make_cam_T(clip, flat, Path(a.clip) / "out" / a.poses_from if a.poses_from else None), min_conf=a.min_conf, min_angle=a.min_angle, max_gap=a.max_gap,
         temporal=not a.no_temporal)
     report(sp, true, flat)
     if a.gate_ref:
