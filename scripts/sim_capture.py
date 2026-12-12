@@ -80,7 +80,8 @@ LEVELS = {
     # the same restaurant's other half (by the windows and the bar), disjoint from "restaurant"'s route
     "restaurant2": dict(map="/Game/Fab/RestaurantScene/Maps/Showcase", preset=None, seed=None, exposure=-1.0, speed=0.65,
                         route=[(450, -60), (630, 40), (680, 280)]),
-    "downtown": dict(map="/Game/Maps/Gen/Map_Gen_Downtown", preset=None, seed=None, exposure=0.0, speed=1.2),
+    "downtown": dict(map="/Game/Maps/Gen/Map_Gen_Downtown", preset=None, seed=None, exposure=-1.0, speed=1.2),
+    "park": dict(map="/Game/Maps/Gen/Map_Gen_Park", preset=None, seed=None, exposure=-1.0, speed=1.2),
 }
 CLIPS = Path.home() / "mcf_scratch" / "clips"  # clips live here; /mnt/data/mcf/clips/<name> is a symlink
 LINKS = Path("/mnt/data/mcf/clips")
