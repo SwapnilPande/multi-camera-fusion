@@ -2,12 +2,15 @@
 
   predict_depth.py --model M --views in.npz --out out.npz [--single] [--fisheye]
 
-in.npz:  images (N,H,W,3) uint8 BGR, K (N,3,3) pinhole intrinsics;
-         optional world_from_cam or cam_from_world (N,4,4), sensor_depth (N,H,W) float32 m (0 = missing).
+in.npz:  images (N,H,W,3) uint8 BGR (all the same size), K (N,3,3) pinhole intrinsics;
+         optional world_from_cam (N,4,4) OpenCV optical, metres (or cam_from_world), pose_known (N,) bool
+         (default all True; False = no pose input for that view), sensor_depth (N,H,W) float32 m (0 = none).
          --fisheye (unik3d only): images are full fisheye frames, fisheye (N,8) = fx,fy,cx,cy,k1..k4 (KB).
 out.npz: depth (N,H,W) float32 metric z-depth m ("range" = ray distance in --fisheye mode),
-         conf (N,H,W) float32 (higher = more confident), time (N,) s per image, vram_gb peak.
+         conf (N,H,W) float32 (higher = more confident), time (N,) s per image, vram_gb peak,
+         world_from_cam_pred (N,4,4) when poses were given (multi-view models, input world frame).
 Multi-view models (da3-nested, mapanything) see all views jointly unless --single.
+da3-nested needs all poses or none: with any pose_known False it runs without pose conditioning.
 """
 import argparse
 import math
@@ -24,6 +27,11 @@ def resize(a, W, H):
     return cv2.resize(a.astype(np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
 
 
+def anchor(world_from_cam, c2w_pred, ref):
+    """Move predicted cam->world poses into the input world frame by matching view `ref`."""
+    return world_from_cam[ref] @ np.linalg.inv(c2w_pred[ref]) @ c2w_pred
+
+
 # ---------------------------------------------------------------- DA3
 def load_da3(name):
     from depth_anything_3.api import DepthAnything3
@@ -38,28 +46,33 @@ def da3_metric(model, rgb, K):
     H, W = rgb.shape[:2]
     f = (K[0, 0] * w / W + K[1, 1] * h / H) / 2  # focal at processing resolution
     conf = p.conf[0] if p.conf is not None else np.ones((h, w))
-    return resize(p.depth[0] * f / 300.0, W, H), resize(conf, W, H)  # README: metric = focal * out / 300
+    return [(resize(p.depth[0] * f / 300.0, W, H), resize(conf, W, H))]  # README: metric = focal * out / 300
 
 
-def da3_nested(model, rgbs, K, cam_from_world):
+def da3_nested(model, rgbs, K, world_from_cam):
+    """Conditioned on the known K (and poses if given); the metric branch's focal scaling uses the known K
+    instead of the predicted one. (DA3's own pose-scale alignment is Umeyama, degenerate for < 3 views.)"""
     H, W = rgbs[0].shape[:2]
-    if cam_from_world is not None and len(rgbs) > 1:
-        # multi-view with poses: conditioned on K + poses, depth rescaled to the (metric) input pose scale
-        p = model.inference(rgbs, extrinsics=cam_from_world, intrinsics=K)
-    else:
-        # single view: condition on K with an identity pose, and use the known K (not the predicted one)
-        # for the metric branch's focal scaling
-        assert len(rgbs) == 1
-        imgs_cpu, ex, ixt = model._preprocess_inputs(rgbs, np.eye(4)[None], K, 504, "upper_bound_resize")
-        imgs, ex_t, in_t = model._prepare_model_inputs(imgs_cpu, ex, ixt)
-        net = model.model
+    ex = None
+    if world_from_cam is not None:
+        ex = np.linalg.inv(world_from_cam)
+    elif len(rgbs) == 1:
+        ex = np.eye(4)[None]  # single view: identity pose so the camera encoder still sees K
+    imgs_cpu, ex, ixt = model._preprocess_inputs(rgbs, ex, K, 504, "upper_bound_resize")
+    imgs, ex_t, in_t = model._prepare_model_inputs(imgs_cpu, ex, ixt)
+    net = model.model
 
-        def metric_scaling(out, met):
-            out.intrinsics = in_t
-            return type(net)._apply_metric_scaling(net, out, met)
-        net._apply_metric_scaling = metric_scaling
-        p = model._convert_to_prediction(model.forward(imgs, model._normalize_extrinsics(ex_t), in_t))
-    return [(resize(d, W, H), resize(c, W, H)) for d, c in zip(p.depth, p.conf)]
+    def metric_scaling(out, met):
+        out.intrinsics = in_t
+        return type(net)._apply_metric_scaling(net, out, met)
+    net._apply_metric_scaling = metric_scaling
+    p = model._convert_to_prediction(model.forward(imgs, model._normalize_extrinsics(ex_t), in_t, []))
+    res = [(resize(d, W, H), resize(c, W, H)) for d, c in zip(p.depth, p.conf)]
+    if world_from_cam is None:
+        return res, None
+    w2c = np.tile(np.eye(4), (len(rgbs), 1, 1))
+    w2c[:, :3] = p.extrinsics[:, :3]
+    return res, anchor(world_from_cam, np.linalg.inv(w2c), 0)
 
 
 # ---------------------------------------------------------------- UniK3D
@@ -79,7 +92,7 @@ def unik3d(model, rgb, K=None, rays=None):
     out = model.infer(torch.from_numpy(rgb).permute(2, 0, 1), camera=cam, rays=rays)
     conf = torch.exp(-out["confidence"][0, 0])  # unik3d predicts |log-depth error|; map to (0,1]
     key = "depth" if rays is None else "distance"
-    return out[key][0, 0].cpu().numpy(), conf.cpu().numpy()
+    return [(out[key][0, 0].cpu().numpy(), conf.cpu().numpy())]
 
 
 def kb_rays(fe, W, H):
@@ -108,7 +121,7 @@ def moge(model, rgb, K):
     x = torch.from_numpy(img).permute(2, 0, 1).float().div(255).to(DEV)
     out = model.infer(x, fov_x=fov_x, apply_mask=False)
     d, m = out["depth"].cpu().numpy(), out["mask"].float().cpu().numpy()
-    return d[t:t + H, l:l + W], m[t:t + H, l:l + W]
+    return [(d[t:t + H, l:l + W], m[t:t + H, l:l + W])]
 
 
 # ---------------------------------------------------------------- MapAnything
@@ -117,30 +130,38 @@ def load_mapanything():
     return MapAnything.from_pretrained("facebook/map-anything").to(DEV).eval()
 
 
-def mapanything(model, rgbs, K, world_from_cam, sensor):
+def mapanything(model, rgbs, K, world_from_cam, known, sensor):
     from uniception.models.encoders.image_normalizations import IMAGE_NORMALIZATION_DICT
     norm = IMAGE_NORMALIZATION_DICT["dinov2"]
-    H, W = rgbs[0].shape[:2]
+    N, H, W = len(rgbs), *rgbs[0].shape[:2]
     # resize (no crop) to long side 518, short side a multiple of 14
     w, h = (518, round(518 * H / W / 14) * 14) if W >= H else (round(518 * W / H / 14) * 14, 518)
-    S = np.diag([w / W, h / H, 1.0])
+    # view 0 is the pose reference for MapAnything: put a view with a known pose first
+    ref = int(np.argmax(known)) if world_from_cam is not None and known.any() else 0
+    order = [ref] + [i for i in range(N) if i != ref]
     views = []
-    for i, rgb in enumerate(rgbs):
-        x = torch.from_numpy(cv2.resize(rgb, (w, h), interpolation=cv2.INTER_AREA)).permute(2, 0, 1).float() / 255
+    for i in order:
+        x = torch.from_numpy(cv2.resize(rgbs[i], (w, h), interpolation=cv2.INTER_AREA)).permute(2, 0, 1).float() / 255
         x = (x - torch.tensor(norm.mean)[:, None, None]) / torch.tensor(norm.std)[:, None, None]
-        Ki = S @ K[i]
+        Ki = K[i].copy()
+        Ki[0, 0], Ki[1, 1] = K[i][0, 0] * w / W, K[i][1, 1] * h / H
         Ki[:2, 2] = (K[i][:2, 2] + 0.5) * [w / W, h / H] - 0.5
         v = {"img": x[None], "data_norm_type": ["dinov2"], "intrinsics": torch.tensor(Ki, dtype=torch.float32)[None]}
-        if world_from_cam is not None:
+        if world_from_cam is not None and known[i]:
             v["camera_poses"] = torch.tensor(world_from_cam[i], dtype=torch.float32)[None]
-        if sensor is not None:
+        if sensor is not None and (sensor[i] > 0).any():
             v["depth_z"] = torch.from_numpy(cv2.resize(sensor[i], (w, h), interpolation=cv2.INTER_NEAREST))[None]
-        if world_from_cam is not None or sensor is not None:
+        if "camera_poses" in v or "depth_z" in v:
             v["is_metric_scale"] = torch.tensor([True])
         views.append(v)
     preds = model.infer(views, memory_efficient_inference=True, apply_mask=False, mask_edges=False)
-    return [(resize(p["depth_z"][0, ..., 0].cpu().numpy(), W, H), resize(p["conf"][0].cpu().numpy(), W, H))
-            for p in preds]
+    res, c2w = [None] * N, np.zeros((N, 4, 4))
+    for i, p in zip(order, preds):
+        res[i] = (resize(p["depth_z"][0, ..., 0].float().cpu().numpy(), W, H), resize(p["conf"][0].float().cpu().numpy(), W, H))
+        c2w[i] = p["camera_poses"][0].float().cpu().numpy()
+    if world_from_cam is None or not known.any():
+        return res, None
+    return res, anchor(world_from_cam, c2w, ref)
 
 
 # ---------------------------------------------------------------- main
@@ -155,49 +176,53 @@ def main():
     z = np.load(a.views)
     rgbs = [cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for im in z["images"]]
     N, H, W = len(rgbs), *rgbs[0].shape[:2]
-    if a.fisheye:
-        assert a.model == "unik3d", "--fisheye is only supported by unik3d"
+    assert not a.fisheye or a.model == "unik3d", "--fisheye is only supported by unik3d"
     K = None if a.fisheye else z["K"].astype(np.float64)
-    wfc = z["world_from_cam"] if "world_from_cam" in z else None
+    wfc = z["world_from_cam"].astype(np.float64) if "world_from_cam" in z else None
     if wfc is None and "cam_from_world" in z:
-        wfc = np.linalg.inv(z["cam_from_world"])
+        wfc = np.linalg.inv(z["cam_from_world"].astype(np.float64))
+    known = z["pose_known"].astype(bool) if "pose_known" in z else np.ones(N, bool)
     sensor = z["sensor_depth"].astype(np.float32) if "sensor_depth" in z else None
 
     model = {"da3-metric": lambda: load_da3(a.model), "da3-nested": lambda: load_da3(a.model),
              "unik3d": load_unik3d, "moge": load_moge, "mapanything": load_mapanything}[a.model]()
     torch.cuda.reset_peak_memory_stats()
 
-    def run(idx):  # list of view indices -> list of (depth, conf)
-        s = lambda x: None if x is None else x[idx]
+    def run(g):  # array of view indices -> ([(depth, conf)], world_from_cam_pred | None)
+        i = g[0]
         if a.model == "da3-metric":
-            return [da3_metric(model, rgbs[idx[0]], K[idx[0]])]
-        if a.model == "da3-nested":
-            return da3_nested(model, [rgbs[i] for i in idx], K[idx], None if wfc is None else np.linalg.inv(wfc[idx]))
+            return da3_metric(model, rgbs[i], K[i]), None
         if a.model == "unik3d":
-            i = idx[0]
-            return [unik3d(model, rgbs[i], rays=kb_rays(z["fisheye"][i], W, H)) if a.fisheye
-                    else unik3d(model, rgbs[i], K=K[i])]
+            return (unik3d(model, rgbs[i], rays=kb_rays(z["fisheye"][i], W, H)) if a.fisheye
+                    else unik3d(model, rgbs[i], K=K[i])), None
         if a.model == "moge":
-            return [moge(model, rgbs[idx[0]], K[idx[0]])]
-        return mapanything(model, [rgbs[i] for i in idx], K[idx], s(wfc), s(sensor))
+            return moge(model, rgbs[i], K[i]), None
+        poses = wfc[g] if wfc is not None and len(g) > 1 else None
+        if a.model == "da3-nested":
+            return da3_nested(model, [rgbs[j] for j in g], K[g], poses if poses is not None and known[g].all() else None)
+        return mapanything(model, [rgbs[j] for j in g], K[g], poses, known[g], None if sensor is None else sensor[g])
 
-    joint = a.model in ("da3-nested", "mapanything") and not a.single and N > 1
-    if a.model == "da3-nested" and wfc is None:
-        joint = False  # without poses da3-nested runs per view (known-K metric scaling)
-    groups = [list(range(N))] if joint else [[i] for i in range(N)]
+    joint = a.model in ("da3-nested", "mapanything") and not a.single
+    groups = [np.arange(N)] if joint else [np.array([i]) for i in range(N)]
     depth, conf, times = np.zeros((N, H, W), np.float32), np.ones((N, H, W), np.float32), np.zeros(N)
+    pred_poses = None
     with torch.inference_mode():
         for g in groups:
             torch.cuda.synchronize()
             t0 = time.time()
-            res = run(np.array(g))
+            res, poses = run(g)
             torch.cuda.synchronize()
             times[g] = (time.time() - t0) / len(g)
             for i, (d, c) in zip(g, res):
                 depth[i] = np.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0)
                 conf[i] = np.nan_to_num(c)
+            if poses is not None:
+                pred_poses = poses
     vram = torch.cuda.max_memory_allocated() / 2**30
-    np.savez(a.out, **{"range" if a.fisheye else "depth": depth}, conf=conf, time=times, vram_gb=vram)
+    out = {"range" if a.fisheye else "depth": depth, "conf": conf, "time": times, "vram_gb": vram}
+    if pred_poses is not None:
+        out["world_from_cam_pred"] = pred_poses.astype(np.float32)
+    np.savez(a.out, **out)
     print(f"{a.model}: {N} views, {np.median(times):.3f} s/img (median), peak VRAM {vram:.1f} GB")
 
 
