@@ -27,10 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcf.align import apply_scales, solve_scales  # noqa: E402
 from mcf.camera import Pinhole  # noqa: E402
-from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
+from mcf.dataset import OAKS, Clip  # noqa: E402
 from mcf.match_align import drop_masked, ff_rows, frame_matches, oak_corr, oak_pnp, oak_rows  # noqa: E402
 from mcf.register import register  # noqa: E402
-from mcf.views import depth_to_points, rig_views  # noqa: E402
+from mcf.views import clip_views, depth_to_points  # noqa: E402
 from run_a import clip_floor, load_frame  # noqa: E402
 
 
@@ -126,8 +126,7 @@ def main():
     out = Path(a.clip) / "out" / f"AM_{a.model}{tags}"
     out.mkdir(parents=True, exist_ok=True)
     oak_names = [o for o in OAKS if o not in a.holdout]
-    f0 = clip[frames[0]]
-    views = rig_views({n: f0.cams[n] for n in FISHEYES if n in f0.cams})
+    views = clip_views(clip)
     masks = chair_masks(a.clip, views)
     floor = clip_floor(clip, frames[::max(1, len(frames) // 30)], oak_names)
     print(out.name, "floor:", None if floor is None else (floor[0].round(3), round(float(floor[1]), 3)))

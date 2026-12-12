@@ -162,15 +162,8 @@ def _ang(T, oc):
     return np.arctan2(np.linalg.norm(q - lam[:, None] * oc["r"], axis=1), lam), lam
 
 
-def oak_pnp(oc, T0, rot_only=False, sig_rot=np.radians(3.0), sig_t=0.02, scales_deg=(4.0, 2.0, 1.0), iters=8,
-            inlier_deg=1.5, min_inliers=12):
-    """Generalized PnP: OAK points oc["X"] (optical, metric) seen along unit rays oc["r"] from centres oc["c"]
-    (base). Cauchy-robust Gauss-Newton on the angular residual with an annealed scale; prior around T0
-    (base_from_optical): rotation about the OAK centre (sig_rot) + translation (sig_t). Returns (T, inlier mask)
-    or (None, mask) when too few inliers."""
-    R0, t0 = T0[:3, :3], T0[:3, 3]
-    R, dt = np.eye(3), np.zeros(3)
-    a0 = oc["X"] @ R0.T
+def _pnp_gn(oc, a0, t0, R, dt, rot_only, sig_rot, sig_t, scales_deg, iters):
+    """Cauchy-robust Gauss-Newton on the angular residual from (R, dt), annealing the scale."""
     npar = 3 if rot_only else 6
     for sc in scales_deg:
         s2 = np.radians(sc) ** 2
@@ -202,11 +195,37 @@ def oak_pnp(oc, T0, rot_only=False, sig_rot=np.radians(3.0), sig_t=0.02, scales_
                 dt = dt + x[3:]
             if np.linalg.norm(x) < 1e-7:
                 break
+    return R, dt
+
+
+def oak_pnp(oc, T0, rot_only=False, sig_rot=np.radians(3.0), sig_t=0.02, scales_deg=(4.0, 2.0, 1.0), iters=8,
+            inlier_deg=1.5, min_inliers=12, min_frac=0.25, starts=24, start_deg=5.0,
+            rng=np.random.default_rng(0)):
+    """Generalized PnP: OAK points oc["X"] (optical, metric) seen along unit rays oc["r"] from centres oc["c"]
+    (base). Multi-start consensus: rotation-only robust GN from TF and from `starts` random rotations within
+    start_deg of it (repetitive texture gives structured outliers that can capture a single start); the start
+    with the most inliers (< inlier_deg) is refined with the prior around T0 (base_from_optical): rotation about
+    the OAK centre (sig_rot) + translation (sig_t) unless rot_only. Returns (T, inlier mask); T is None when
+    the consensus is too small (< min_inliers or < min_frac of the correspondences)."""
+    R0, t0 = T0[:3, :3], T0[:3, 3]
+    a0 = oc["X"] @ R0.T
+    best = None
+    for k in range(starts + 1):
+        Rs = np.eye(3) if k == 0 else Rotation.from_rotvec(
+            rng.normal(size=3) / np.sqrt(3) * np.radians(start_deg) * rng.uniform(0.2, 1.0)).as_matrix()
+        R, _ = _pnp_gn(oc, a0, t0, Rs, np.zeros(3), True, np.radians(10.0), sig_t, (2.0, 1.0), iters)
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = R @ R0, t0
+        n = int((_ang(T, oc)[0] < np.radians(inlier_deg)).sum())
+        if best is None or n > best[0]:
+            best = (n, R)
+    R, dt = _pnp_gn(oc, a0, t0, best[1], np.zeros(3), rot_only, sig_rot, sig_t, scales_deg[-2:], iters)
     T = np.eye(4)
     T[:3, :3], T[:3, 3] = R @ R0, t0 + dt
     ang, lam = _ang(T, oc)
     inl = (ang < np.radians(inlier_deg)) & (lam > 0.2)
-    return (T if inl.sum() >= min_inliers else None), inl
+    ok = inl.sum() >= max(min_inliers, min_frac * len(inl))
+    return (T if ok else None), inl
 
 
 def oak_rows(items, oc, T, w=4.0, max_deg=2.0, max_pred=0.7, noise_per_m=0.01, ref=0.03):
