@@ -51,7 +51,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_c import init_state, load_pred, setup  # noqa: E402
+from run_c import chair_masks, init_state, load_pred, setup  # noqa: E402
 
 from mcf.bundle import cam_T, grid, rays  # noqa: E402
 
@@ -124,18 +124,6 @@ class Loftr:
         if keep.sum() > self.max_kp:
             keep[np.nonzero(keep)[0][np.argsort(-c[keep])[self.max_kp:]]] = False
         return ka[keep], kb[keep], c[keep]
-
-
-def chair_masks(clip_root, flat, oaks):
-    """{image index: bool mask of chair pixels} from chair_mask/<cam>.png, or {} when the clip has none."""
-    d = Path(clip_root) / "chair_mask"
-    if not d.exists():
-        return {}
-    k = np.ones((9, 9), np.uint8)
-    raw = {p.stem: cv2.dilate(cv2.imread(str(p), cv2.IMREAD_GRAYSCALE), k) > 0 for p in d.glob("*.png")}
-    out = {c: v.sample(raw[n].astype(np.uint8), cv2.INTER_NEAREST) > 0 for c, (n, v) in enumerate(flat) if n in raw}
-    out.update({len(flat) + j: raw[o] for j, o in enumerate(oaks) if o in raw})
-    return out
 
 
 def main():
@@ -237,7 +225,10 @@ def main():
                     ua, ub, sc = M.match(feats[ka, ca], feats[kb, cb])
                     if len(ua) < a.min_inliers:
                         continue
-                    _, inl = cv2.findFundamentalMat(ua, ub, cv2.USAC_MAGSAC, a.ransac_px, 0.999, 10000)
+                    try:
+                        _, inl = cv2.findFundamentalMat(ua, ub, cv2.USAC_MAGSAC, a.ransac_px, 0.999, 10000)
+                    except cv2.error:  # degenerate pair (OpenCV USAC can assert instead of failing)
+                        inl = None
                     if inl is None or inl.sum() < a.min_inliers:
                         continue
                     inl = inl.ravel().astype(bool)

@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -79,6 +80,18 @@ def init_state(clip, frames, flat, rig, oaks, fes, init, perturbed=False):
     return st, ref
 
 
+def chair_masks(clip_root, flat, oaks):
+    """{image index: bool mask of chair pixels} from chair_mask/<cam>.png, or {} when the clip has none."""
+    d = Path(clip_root) / "chair_mask"
+    if not d.exists():
+        return {}
+    k = np.ones((9, 9), np.uint8)
+    raw = {p.stem: cv2.dilate(cv2.imread(str(p), cv2.IMREAD_GRAYSCALE), k) > 0 for p in d.glob("*.png")}
+    out = {c: v.sample(raw[n].astype(np.uint8), cv2.INTER_NEAREST) > 0 for c, (n, v) in enumerate(flat) if n in raw}
+    out.update({len(flat) + j: raw[o] for j, o in enumerate(oaks) if o in raw})
+    return out
+
+
 def load_pred(clip, model, i):
     return np.load(clip.root / "pred" / model / f"{i:06d}.npz")["views"].astype(np.float32)
 
@@ -133,15 +146,20 @@ def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0, max
     return c.select(inl)
 
 
-def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor, n_overlap):
+def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor, n_overlap, chair):
     anchors, floor, overlaps = [], [], []
     for k, i in enumerate(frames):
         pred, fr = load_pred(clip, model, i), clip[i]
         valid = pred > 0.05
+        for c in range(rig.V):
+            if c in chair:
+                valid[c] &= ~chair[c]
         for j, o in enumerate(oaks):
             z = fr.depth(o)
             if z is None:
                 continue
+            if rig.V + j in chair:
+                z = np.where(chair[rig.V + j], 0, z)
             a = make_anchors(rig, st, k, j, z, pred, valid, sg.anchor, n_max=n_anchor)
             if a is not None:
                 anchors.append(a)
@@ -196,6 +214,7 @@ def main():
         init = None
     print(f"{len(frames)} frames, {rig.V} views, OAKs {oaks}; init from {init}")
     st, ref = init_state(clip, frames, flat, rig, oaks, fes, init, a.perturbed)
+    chair = chair_masks(clip.root, flat, oaks)  # dense terms skip the chair body (matches already do)
     plane = clip_floor(clip, frames[::max(1, len(frames) // 30)], oaks)
     print("floor:", None if plane is None else (plane[0].round(3), round(float(plane[1]), 3)))
     pb = Problem(rig, ref, plane=plane, sg=sg, fe_trans=a.fe_trans, odom=Odom(odometry(clip, frames, a.perturbed),
@@ -204,7 +223,7 @@ def main():
         pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st, a.gate_px, a.max_matches)
     for it in range(a.outer):
         pb.anchors, pb.floor, pb.overlaps = build_obs(clip, a.model, frames, rig, oaks, st, plane, sg,
-                                                      a.anchors_per_frame // max(1, len(oaks)), a.overlaps_per_frame)
+                                                      a.anchors_per_frame // max(1, len(oaks)), a.overlaps_per_frame, chair)
         print(f"outer {it}: {0 if pb.anchors is None else len(pb.anchors)} anchors, "
               f"{0 if pb.overlaps is None else len(pb.overlaps)} overlaps, "
               f"{0 if pb.floor is None else len(pb.floor.f)} floor points", flush=True)
