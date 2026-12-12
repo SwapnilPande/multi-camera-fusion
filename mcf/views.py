@@ -11,11 +11,12 @@ import numpy as np
 from .camera import Fisheye, Pinhole, View, make_views
 from .dataset import FISHEYES
 
-# yaw about base z (deg) x pitch down (deg): 3 across the fisheye's axis, plus 2 looking down at the floor
+# yaw about base z (deg) x pitch down (deg): 3 across the fisheye axis, plus 2 looking down at the floor.
+# 640x400 (the OAK colour size) so all images of a frame can go through a multi-view model together.
 LAYOUT = [(-55, 5), (0, 5), (55, 5), (-35, 50), (35, 50)]
 
 
-def rig_views(fisheyes, size=(512, 384), hfov=100.0, layout=LAYOUT):
+def rig_views(fisheyes, size=(640, 400), hfov=100.0, layout=LAYOUT):
     """{fisheye name: [View]} with view.optical_from_view set; base_from_optical follows the fisheye."""
     out = {}
     for name, cam in fisheyes.items():
