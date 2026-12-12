@@ -31,30 +31,27 @@ from mcf.dataset import OAKS, Clip  # noqa: E402
 from mcf.match_align import drop_masked, ff_rows, frame_matches, oak_corr, oak_pnp, oak_rows  # noqa: E402
 from mcf.register import register  # noqa: E402
 from mcf.views import clip_views, depth_to_points  # noqa: E402
-from run_a import clip_floor, load_frame  # noqa: E402
+from run_a import chair_masks, clip_floor, load_frame  # noqa: E402
 
 
 def rot_deg(C):
     return float(np.degrees(np.arccos(np.clip((np.trace(C[:3, :3]) - 1) / 2, -1, 1))))
 
 
-def chair_masks(clip_dir, views, dilate=9):
-    """Image name -> bool chair-body mask (CLIP/chair_mask, sim clips), dilated; views resampled from fisheyes."""
-    md = Path(clip_dir) / "chair_mask"
-    if not md.is_dir():
-        return {}
+def match_masks(chair, views, dilate=9):
+    """Image name -> dilated chair-body mask for dropping matches: views resampled from their fisheye, OAKs as is."""
     ker = np.ones((dilate, dilate), np.uint8)
     out = {}
-    for p in md.glob("*.png"):
-        m = (cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0).astype(np.uint8)
-        for v in views.get(p.stem, []):
+    for n, m in chair.items():
+        m = m.astype(np.uint8)
+        for v in views.get(n, []):
             out[v.name] = cv2.dilate(v.sample(m, cv2.INTER_NEAREST), ker) > 0
-        if p.stem not in views:
-            out[p.stem] = cv2.dilate(m, ker) > 0
+        if n not in views:
+            out[n] = cv2.dilate(m, ker) > 0
     return out
 
 
-def solve_frame_am(f, items, oak_names, prev_p, floor, M, a, masks):
+def solve_frame_am(f, items, oak_names, prev_p, floor, M, a, masks, chair):
     index = {it.cam.name: k for k, it in enumerate(items)}
     na, nb, uva, uvb = frame_matches(M, f.i)
     st = {"frame": f.i, "matches": len(na)}
@@ -63,6 +60,7 @@ def solve_frame_am(f, items, oak_names, prev_p, floor, M, a, masks):
     ff, cnt = ff_rows(items, index, na, nb, uva, uvb, ratio=a.ff, tri=a.tri) if (a.ff or a.tri) else ([], {})
     st.update(cnt)
     depths = {o: f.depth(o) for o in oak_names if o in f.cams and f.depth(o) is not None}
+    depths = {o: np.where(chair[o], 0, z) if o in chair else z for o, z in depths.items()}
     corr, ocs = {o: np.eye(4) for o in depths}, {}
     for o, z in depths.items():
         ocs[o] = oak_corr(items, index, f.cams[o], z, na, nb, uva, uvb)
@@ -127,15 +125,16 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     oak_names = [o for o in OAKS if o not in a.holdout]
     views = clip_views(clip)
-    masks = chair_masks(a.clip, views)
+    chair = chair_masks(a.clip)
+    masks = match_masks(chair, views)
     floor = clip_floor(clip, frames[::max(1, len(frames) // 30)], oak_names)
     print(out.name, "floor:", None if floor is None else (floor[0].round(3), round(float(floor[1]), 3)))
     fisheye_T = {n: np.array(T) for n, T in json.loads(Path(a.fisheye_T).read_text()).items()} if a.fisheye_T else {}
     prev_p = None
     with open(out / "stats.jsonl", "w") as sf:
         for i in frames:
-            f, items = load_frame(clip, i, pred_dir, views, fisheye_T)
-            p, corr, st = solve_frame_am(f, items, oak_names, prev_p, floor, M, a, masks)
+            f, items = load_frame(clip, i, pred_dir, views, fisheye_T, chair)
+            p, corr, st = solve_frame_am(f, items, oak_names, prev_p, floor, M, a, masks, chair)
             prev_p = p
             np.savez_compressed(out / f"{i:06d}.npz", views=np.stack(apply_scales(items, p)).astype(np.float16),
                      view_T=np.stack([it.cam.base_from_optical for it in items]), params=p,
