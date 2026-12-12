@@ -3,7 +3,8 @@
 Unknowns, all kept as matrices / arrays and corrected in place:
   W[f]       world_from_base per frame (frame 0 fixed)
   k          log odometry scale: true translation = e^k x odometry translation
-  fe[j]      base_from_fisheye per fisheye (6-DoF, prior around the nominal mount)
+  fe[j]      base_from_fisheye per fisheye (rotation, prior around the nominal mount; translation only with
+             Problem.fe_trans: it trades off against mono depth offsets)
   oak[f,o]   base_from_oak per frame: wobble, rotation about the camera centre (translation held tightly)
   s[f,v]     per-view log-scale a + b x + c y as in mcf/align.py, smooth over time
 Every SE(3) T = [R, t] is perturbed as [Exp(w) R, t + d] (rotation about its own origin).
@@ -387,6 +388,7 @@ class Problem:
     plane: tuple | None = None  # (n, d) in base_link
     odom: Odom | None = None
     sg: Sigmas = field(default_factory=Sigmas)
+    fe_trans: bool = False  # refine fisheye mount translation (else held: it trades off against mono depth offsets)
 
 
 def linearize(st, pb, jac=True):
@@ -434,13 +436,17 @@ def solve(st, pb, iters=20, verbose=True):
     """Levenberg-Marquardt with Cauchy IRLS. Returns the refined State."""
     r, c, J, _, L = linearize(st, pb)
     cost, lam = robust_cost(r, c), 1e-4
+    held = np.zeros(L.n, bool)
+    if not pb.fe_trans:
+        held[(L.fe0 + 6 * np.arange(L.n_fe)[:, None] + np.arange(3, 6)).ravel()] = True
     for it in range(iters):
         w = np.where(c > 0, 1 / (1 + (r / np.where(c > 0, c, 1)) ** 2), 1.0)
         JtW = (J.T @ sp.diags(w)).tocsr()
         H, g = (JtW @ J).tocsc(), JtW @ r
         dH = H.diagonal()
         while True:
-            dx = spsolve(H + sp.diags(lam * dH + 1e-9), -g)
+            dx = spsolve(H + sp.diags(lam * dH + 1e-9 + 1e12 * held), -np.where(held, 0, g))
+            dx[held] = 0
             st2 = apply(st, dx, L)
             r2, c2, _, _, _ = linearize(st2, pb, jac=False)
             cost2 = robust_cost(r2, c2)

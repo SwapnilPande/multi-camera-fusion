@@ -180,6 +180,7 @@ def main():
     ap.add_argument("--iters", type=int, default=15)
     ap.add_argument("--anchors-per-frame", type=int, default=3000)
     ap.add_argument("--max-matches", type=int, default=400000)
+    ap.add_argument("--fe-trans", action="store_true", help="also refine fisheye mount translations")
     ap.add_argument("--gate-px", type=float, default=40.0, help="drop matches off by more than this at the initial state")
     a = ap.parse_args()
     t0 = time.time()
@@ -191,7 +192,7 @@ def main():
     st, ref = init_state(clip, frames, flat, rig, oaks, fes, init, a.perturbed)
     plane = clip_floor(clip, frames[::max(1, len(frames) // 30)], oaks)
     print("floor:", None if plane is None else (plane[0].round(3), round(float(plane[1]), 3)))
-    pb = Problem(rig, ref, plane=plane, sg=sg, odom=Odom(odometry(clip, frames, a.perturbed),
+    pb = Problem(rig, ref, plane=plane, sg=sg, fe_trans=a.fe_trans, odom=Odom(odometry(clip, frames, a.perturbed),
                                                          None if a.no_gyro else gyro_dyaw(clip, frames)))
     if not a.no_matches:
         pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st, a.gate_px, a.max_matches)
