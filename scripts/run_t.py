@@ -181,7 +181,10 @@ def main():
     ap.add_argument("--densify", nargs="*", default=["lin", "field"], choices=["lin", "quad", "field"])
     ap.add_argument("--no-temporal", action="store_true")
     ap.add_argument("--calib", default="rot", choices=["none", "rot", "full"],
-                    help="self-calibrate fisheye mounts from matches: rotations, or rotations + translations")
+                    help="self-calibrate fisheye mounts from matches: rotations (default), or rotations + translations "
+                         "(not recommended: two-view rows cannot see baseline lengths)")
+    ap.add_argument("--mounts-from", default=None,
+                    help="start from another method's refined fisheye mounts: its CLIP/out/<METHOD>/<frame>.npz view_T")
     ap.add_argument("--frames", default=None, help="slice a:b:c")
     ap.add_argument("--reuse-sparse", action="store_true", help="load CLIP/sparse/T<tags>.npz instead of rebuilding")
     a = ap.parse_args()
@@ -221,7 +224,7 @@ def main():
     odom = np.stack([odom_of(clip.records[i]) for i in frames])
 
     tags = "".join(["_pert" if a.perturbed else "", {"none": "_nocal", "rot": "", "full": "_calt"}[a.calib],
-                    "_notemp" if a.no_temporal else "",
+                    f"_m{a.mounts_from.split('_')[0]}" if a.mounts_from else "", "_notemp" if a.no_temporal else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     sp_file = root / "sparse" / f"T{tags}.npz"
     if a.reuse_sparse and sp_file.exists():
@@ -234,13 +237,23 @@ def main():
         m = load_matches(root, names, frames, chair, sizes)
         g = Gates()
         calib = None
-        if a.calib != "none":
+        if a.mounts_from:
             Tfe = np.stack([recs[0].cams[n].base_from_optical for n in fes])
+            vt = np.load(root / "out" / a.mounts_from / f"{frames[0]:06d}.npz")["view_T"]
+            first = [fe_of[:V].tolist().index(j) for j in range(len(fes))]
+            Cm = np.stack([vt[c] @ np.linalg.inv(flat[c][1].optical_from_view) @ np.linalg.inv(Tfe[j])
+                           for j, c in enumerate(first)])
+            Tcam[:, :V] = Cm[fe_of[:V]][None] @ Tcam[:, :V]
+            print("mounts from", a.mounts_from, json.dumps(mount_errors(root, recs[0], fes, Cm)))
+        if a.calib != "none":
+            Tfe = np.stack([Tcam[0, fe_of[:V].tolist().index(j)] @ np.linalg.inv(flat[fe_of[:V].tolist().index(j)][1].optical_from_view)
+                            for j in range(len(fes))])
             Ofv = np.stack([v.optical_from_view for _, v in flat])
             cross, oakr = calib_rows(m, Tcam, Kcam, is_view, fe_of, oak_depth, g)
             Cfe, calib = calibrate_rig(Tfe, Ofv, Kcam[:V], fe_of[:V], cross, oakr, trans=a.calib == "full")
             Tcam[:, :V] = Cfe[fe_of[:V]][None] @ Tcam[:, :V]
-            calib["vs_truth"] = mount_errors(root, recs[0], fes, Cfe)
+            calib["vs_truth"] = mount_errors(root, recs[0], fes, Cfe @ Tfe @ np.linalg.inv(
+                np.stack([recs[0].cams[n].base_from_optical for n in fes])))
             print("calib:", json.dumps(calib))
         obs, Tcam, stats = build_sparse(m, frames, Tcam, Kcam, is_view, fe_of, oak_depth, odom, g,
                                         temporal=not a.no_temporal)
