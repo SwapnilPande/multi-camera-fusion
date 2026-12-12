@@ -337,7 +337,7 @@ def main():
     tags = "".join(["_" + src, f"_g{a.gate:g}" if a.gate else "", f"_oak{a.oak_pose}",
                     "".join(f"_free-{o.split('_')[0]}" for o in a.free_oak if a.oak_pose == "given"),
                     f"_past{a.past}" if a.past else "", "" if a.long == 518 else f"_L{a.long}",
-                    f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", f"_cal{a.calib}" if a.calib else "",
+                    f"_P-{a.poses_from}" if a.poses_from else "", f"_cal{a.calib}" if a.calib else "",
                     "_ps" if a.post_scale else "",
                     "_vpred" if a.view_pose == "pred" else "", "_pert" if a.perturbed else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
