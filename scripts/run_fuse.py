@@ -12,7 +12,7 @@ input method, so evaluate.py / render_videos.py / export_ui_bag.py work on it un
       [--window W --poses-from C_METHOD]
 
 OAKs: only those the method used (it has oak_T_<oak>), so a held-out OAK stays held out; --all-oaks adds the
-rest at their TF pose. Chair pixels (CLIP/chair_mask) are not integrated.
+rest at their TF pose (frames_wobble.jsonl on sim clips, never the true pose). Chair pixels (CLIP/chair_mask) are not integrated.
 --window integrates neighbouring frames too, placed by world_from_base of --poses-from (offline: uses future frames).
 Writes CLIP/out/<METHOD>_F<tags>/<i>.npz.
 """
@@ -119,7 +119,8 @@ def main():
     a = ap.parse_args()
     if a.window and not a.poses_from:
         ap.error("--window needs --poses-from")
-    clip = Clip(a.clip)
+    wob = Path(a.clip) / "frames_wobble.jsonl"  # sim: the poses the robot would report; frames.jsonl there is truth
+    clip = Clip(a.clip, wob.name) if wob.exists() else Clip(a.clip)
     src = Path(a.clip) / "out" / a.method
     tag = f"_F{a.voxel * 100:g}cm_t{a.trunc:g}_o{a.oak_weight}" + ("_allo" if a.all_oaks else "") + ("" if a.fill == "none" else f"_fill{a.fill}") + \
         (f"_st{a.stereo}w{a.stereo_weight}" if a.stereo else "") + \
