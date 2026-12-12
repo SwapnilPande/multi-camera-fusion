@@ -56,7 +56,15 @@ coverage (single-view surface, e.g. floor right at the chair; accuracy over cove
 broken views (T+C's front_right right view was at -0.85 log error from the rider's leg). Temporal windows add coverage
 but carve thin near obstacles (chair legs) unless guarded — not the default. Error breakdown: `scripts/noise_diag.py`.
 
-- [ ] **Dense stereo to anchor the mono depth.** We already calibrate mono depth with *sparse* stereo (triangulated
+- [x] **Dense stereo** (FoundationStereo across fisheye pairs, `scripts/run_stereo.py`): where confident (~53% of
+  pixels) abs_rel 0.022 vs 0.073 for T+C. Used directly in T (`run_t --stereo NAME --stereo-direct --stereo-fine 8`):
+  89.4% of all pixels within 10% of GT vs 81.3% (sim_indoor frames 0-8). Fused with stereo: 5.1% outliers. Slow
+  (~87 s/frame); not yet run on every frame or on sim_indoor2. Notes below kept for history.
+- [ ] **RammpUI PGM edge cut** tears ~40% of the depth beyond 1.5 m (3 cm/px vs grazing floors): the speckled holes.
+  Proposal for `RammsPGM.ush`: don't cut between two floor points (render_videos `--floor-h 0.05` shows it), or a
+  depth-relative cut. UI-side change, not in the depth.
+- [ ] Stereo covers nothing under 0.6 m (z_min) and only fisheye-pair overlaps; speed it up (fewer iters / half res).
+- [ ] (history) **Dense stereo to anchor the mono depth.** We already calibrate mono depth with *sparse* stereo (triangulated
   keypoints). Go dense: learned stereo (FoundationStereo / RAFT-Stereo) on the overlapping fisheye view pairs with
   C's calibrated mounts; use stereo depth directly where confident and as dense anchors for T's correction field
   elsewhere (no overlap, blank walls, glare, far range). Targets the remaining shape error (e.g. the rider's leg
