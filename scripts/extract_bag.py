@@ -226,6 +226,7 @@ def main():
                 T = tf.lookup(BASE, c, ti) @ se3(BODY_FROM_OPTICAL)  # driver frame not in TF: assume ROS optical
                 stats[f"{c}_assumed_optical"] += 1
             e = {"image": data, "base_from_optical": T, "dt": ti - t}
+            cams_meta[c].setdefault("base_from_optical", np.asarray(T).tolist())  # nominal mount: first frame's TF
             if c in deps and deps[c]:
                 k = int(np.argmin([abs(x[0] - ti) for x in deps[c]]))
                 if abs(deps[c][k][0] - ti) < 0.02 and deps[c][k][1] is not None:
