@@ -8,6 +8,7 @@ Reported, averaged over frames:
   oak:<name>   all views' points rendered into an OAK vs its depth (GT if present, else sensor depth;
                only meaningful for an OAK the method did not use as an anchor)
   seam         median |log ratio| where views of different fisheyes overlap (no GT needed)
+Chair pixels (CLIP/chair_mask/<cam>.png, sim clips) are dropped everywhere by default; --no-mask-chair keeps them.
 Writes CLIP/out/<METHOD>/metrics.json.
 """
 
@@ -63,6 +64,7 @@ def main():
     ap.add_argument("method")
     ap.add_argument("--raw", action="store_true", help="METHOD is a model under pred/ (no correction)")
     ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--no-mask-chair", action="store_true", help="keep chair pixels (CLIP/chair_mask) in the scores")
     a = ap.parse_args()
     clip = Clip(a.clip)
     src = Path(a.clip) / ("pred" if a.raw else "out") / a.method
@@ -70,6 +72,11 @@ def main():
     f0 = clip[frames[0]]
     views = rig_views({n: f0.cams[n] for n in FISHEYES if n in f0.cams})
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
+    md = Path(a.clip) / "chair_mask"
+    chair = {} if a.no_mask_chair or not md.is_dir() else {
+        p.stem: cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0 for p in md.glob("*.png")}
+    keep = [~(v.sample(chair[n].astype(np.uint8), cv2.INTER_NEAREST) > 0) if n in chair else np.ones_like(v.valid)
+            for n, v in flat]
     rows = {"views_gt": [], "seam": [], **{f"oak:{o}": [] for o in OAKS}}
     for i in frames:
         f = clip[i]
@@ -77,10 +84,10 @@ def main():
         D = r["views"].astype(np.float32)
         Ts = r["view_T"] if "view_T" in r else [posed(v, f.cams[n].base_from_optical).base_from_optical for n, v in flat]
         items = []
-        for (n, v), d, T in zip(flat, D, Ts):
+        for (n, v), d, T, kp in zip(flat, D, Ts, keep):
             pv = posed(v, f.cams[n].base_from_optical)
             pv.base_from_optical = T
-            items.append(Item(pv, d, v.valid & (d > 0), n))
+            items.append(Item(pv, d, v.valid & (d > 0) & kp, n))
         # vs ground truth per view, evaluated with the TRUE pose (GT is in the camera's own frame)
         g = [view_gt(v, f.gt(n)) for n, v in flat] if all(f.gt(n) is not None for n in views) else None
         if g is not None:
@@ -94,6 +101,8 @@ def main():
                 continue
             ref = f.gt(o)
             ref = f.depth(o) if ref is None else ref
+            if ref is not None and o in chair:
+                ref = np.where(chair[o], 0, ref)
             if ref is not None:
                 rows[f"oak:{o}"].append(score_points(cloud, f.cams[o], ref, max_depth=6.0))
     res = {k: mean_metrics(v) for k, v in rows.items() if v}
