@@ -65,6 +65,16 @@ but carve thin near obstacles (chair legs) unless guarded — not the default. E
   (views abs_rel 0.047, seam 0.004); + fusion with stereo 81.7% / **5.5%** / **0.078** at 86.4% coverage (abs_rel 0.039);
   + `--fill agreed` 86.0% / 6.3% / 0.094 at 91.8% coverage (best balance); `--fill all` 90.4% / 9.6% / 0.128 (the
   fusion holes are where stereo direct is wrong, so filling them back gains nothing).
+- [x] **First real bag** (slamsplat2 2026-12-11, 83-93 s while driving, gen_1_5 mounts from rammp-deployments, scene
+  OAK held out): T 0.169 abs_rel vs the held-out OAK (sim T+C 0.161), seam 0.071 (sim 0.025); + fusion 0.135, d1
+  0.77 -> 0.87, seam 0.001. Chair mask from pixels that never change across the whole 85 s drive (no segmentation on
+  real data). The C calib gate rejected (wanted 3.0 deg / 17 cm; odom scale 0.90), so recorded mounts were used.
+- [ ] **Real fisheye calibration** is now the bottleneck: per-fisheye floor height at 0.8-2.5 m spans +1.6 to -8 cm
+  (front_right lowest), FoundationStereo keeps 15% of pixels vs 53% in sim (rectification off), and all six
+  fisheyes publish the same generic camera_info (no per-camera intrinsics anywhere). Next: floor-plane rows in C,
+  per-camera intrinsics (focal + k1) in the calib, check odom scale; then re-run stereo.
+- [ ] **Camera dropouts:** the wrist OAK dropped 0.5 s (5 frames) at 85.4 s; run_c/match_clip assume every frame has
+  every OAK. Tolerate missing cameras instead of cutting around them.
 - [ ] **RammpUI PGM edge cut** tears ~40% of the depth beyond 1.5 m (3 cm/px vs grazing floors): the speckled holes.
   Proposal for `RammsPGM.ush`: don't cut between two floor points (render_videos `--floor-h 0.05` shows it), or a
   depth-relative cut. UI-side change, not in the depth.
