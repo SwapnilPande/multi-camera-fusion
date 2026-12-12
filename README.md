@@ -77,6 +77,12 @@ but carve thin near obstacles (chair legs) unless guarded — not the default. E
   6-26 deg ray swings on real, 0.6-2.5 deg on sim) - the cross-frame and OAK rows are what pin it.
 - [x] **Real T on the self-calibrated clip** (scene OAK held out): abs_rel 0.169 -> **0.118**, within 5% 30% -> 41%,
   within 25% 77% -> 89%, seam 0.071 -> 0.048; FoundationStereo coverage 15% -> ~45% (sim 53%).
+- [ ] **Full rig self-calibration** (`scripts/calib_rig.py`: fisheye intrinsics + rotations + translations, both OAK
+  mounts, floor rows from OAK depth, scene<->wrist OAK rows; rig mean position pinned). Sim test with a perturbed
+  calibration (~1 deg / 2-5 cm, OAK wobble, noisy odom): median ray error vs truth 0.74-0.98 deg before, 0.56-1.46
+  after (all) or 0.63-1.53 (rotations + intrinsics only), OAK mounts 0.8 -> 8-10 cm. Self-calibration from a drive
+  fixes gross errors (real front_left ~7 deg) but not ~1 deg / few-cm ones: that needs a calibration session
+  (ChArUco through each fisheye overlap, measured base_link -> arm_mount). Not applied.
 - [ ] **Rig offset vs base_link / odometry scale:** the C calib stage (gate still rejects) proposes the same shift for
   all six fisheyes (+1..9 cm x, -3..9 cm y, 0..-4 cm z) with odom scale 0.90; the gen_1_5 base_link -> arm_mount is
   fitted, not measured, and the fisheyes hang off it. Moves the whole scene vs the chair outline, not its consistency.
