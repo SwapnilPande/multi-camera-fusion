@@ -130,7 +130,9 @@ def main():
     ap.add_argument("--start", type=float, default=0.0, help="seconds from bag start")
     ap.add_argument("--end", type=float, default=1e9)
     ap.add_argument("--fps", type=float, default=10.0)
-    ap.add_argument("--mounts", help="rammp-deployments transforms/cameras.yaml (overrides bag camera mounts)")
+    ap.add_argument("--mounts", action="append", default=[],
+                    help="rammp-deployments robots/<robot>/transforms/{cameras,world}.yaml; repeatable. Overrides the "
+                         "bag's static transforms for those frames (a bag may predate the latest calibration)")
     ap.add_argument("--list", action="store_true", help="print topics and exit")
     a = ap.parse_args()
 
@@ -187,8 +189,8 @@ def main():
                 else:
                     deps[cam].append((stamp(m), encode_depth(m), m.header.frame_id))
 
-    if a.mounts:  # re-attach camera roots with the latest calibration
-        for child, (parent, T) in load_mounts(a.mounts).items():
+    for mf in a.mounts:  # re-attach frames with the latest calibration
+        for child, (parent, T) in load_mounts(mf).items():
             tf.static[child] = (parent, T)
             tf.dyn_parent.pop(child, None)
 

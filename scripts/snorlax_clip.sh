@@ -21,9 +21,16 @@ case "${1:-}" in
   cut)
     BAG=$2 NAME=$3 START=$4 END=$5 FPS=${6:-10}
     sync_code
-    ssh $R "cd $RDIR && git -C ~/rammp-deployments show origin/dev:december_2026/config/robots/gen_1_5/transforms/cameras.yaml > /tmp/mcf_cameras.yaml 2>/dev/null || true; \
-      .venv/bin/python scripts/extract_bag.py '$BAG' /tmp/mcf_clip_$NAME --start $START --end $END --fps $FPS \
-        \$( [ -s /tmp/mcf_cameras.yaml ] && echo --mounts /tmp/mcf_cameras.yaml ) && tar -C /tmp -cf /tmp/mcf_clip_$NAME.tar mcf_clip_$NAME && du -sh /tmp/mcf_clip_$NAME.tar"
+    # latest gen_1_5 transforms (the only robot with the fisheyes) from rammp-deployments origin/dev
+    RD=${RAMMP_DEPLOYMENTS:-$HOME/flatbot-support-workspace/rammp-deployments}
+    git -C "$RD" fetch -q origin dev
+    for f in cameras world; do
+      git -C "$RD" show origin/dev:december_2026/config/robots/gen_1_5/transforms/$f.yaml > /tmp/mcf_$f.yaml
+    done
+    scp -q /tmp/mcf_cameras.yaml /tmp/mcf_world.yaml $R:/tmp/
+    ssh $R "cd $RDIR && .venv/bin/python scripts/extract_bag.py '$BAG' /tmp/mcf_clip_$NAME --start $START --end $END \
+        --fps $FPS --mounts /tmp/mcf_world.yaml --mounts /tmp/mcf_cameras.yaml \
+      && tar -C /tmp -cf /tmp/mcf_clip_$NAME.tar mcf_clip_$NAME && du -sh /tmp/mcf_clip_$NAME.tar"
     # snorlax -> muk -> gengar (snorlax may not reach gengar directly)
     rsync -a --partial --info=progress2 $R:/tmp/mcf_clip_$NAME.tar /tmp/
     ssh desktop "mkdir -p /mnt/data/mcf/clips" && rsync -a --partial /tmp/mcf_clip_$NAME.tar desktop:/tmp/ \
