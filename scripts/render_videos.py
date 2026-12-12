@@ -49,19 +49,45 @@ def label(img, text, org=(10, 24), scale=0.6):
     return img
 
 
-def feeds(frame):
+class Colors:
+    """Exposure / white balance from scripts/color_gains.py: image * exp(gain[frame, cam] + fisheye falloff(theta))."""
+
+    def __init__(self, path, clip):
+        g = np.load(path)
+        self.cams, self.g, self.fall = list(g["cams"]), g["log_gain"], g["falloff"]
+        self.th = {}
+        for n in self.cams[:len(self.fall)]:
+            cam = clip.camera(n)
+            yy, xx = np.mgrid[0:cam.height, 0:cam.width]
+            ray = cam.unproject(np.stack([xx.ravel(), yy.ravel()], 1).astype(float))
+            th = np.arccos(np.clip(ray[:, 2], -1, 1)).reshape(cam.height, cam.width)
+            self.th[n] = th
+
+    def __call__(self, img, n, i):
+        if n not in self.cams:
+            return img
+        c = self.cams.index(n)
+        lg = self.g[min(i, len(self.g) - 1), c][None, None, :].astype(np.float32)
+        if n in self.th and img.shape[:2] == self.th[n].shape:
+            t2 = self.th[n] ** 2
+            lg = lg + (self.fall[c, 0] * t2 + self.fall[c, 1] * t2 * t2)[..., None]
+        return np.clip(img.astype(np.float32) * np.exp(lg), 0, 255).astype(np.uint8)
+
+
+def feeds(frame, colors=None):
     """2x4 strip of the raw feeds; fisheyes are mounted upside down, so turned upright."""
     tiles = []
     for n in FISHEYES + OAKS:
         t = np.zeros((TILE[1], TILE[0], 3), np.uint8)
         if n in frame.cams:
-            img = cv2.resize(frame.image(n), TILE, interpolation=cv2.INTER_AREA)
+            img = frame.image(n)
+            img = cv2.resize(colors(img, n, frame.i) if colors else img, TILE, interpolation=cv2.INTER_AREA)
             t = cv2.rotate(img, cv2.ROTATE_180) if n in FISHEYES else img
         tiles.append(label(t, n.replace("fisheye_", "").replace("_camera", " oak"), (6, 18), 0.5))
     return np.vstack([np.hstack(tiles[:4]), np.hstack(tiles[4:])])
 
 
-def frame_views(clip, tf, views, i, out_dir, chair):
+def frame_views(clip, tf, views, i, out_dir, chair, colors=None, box=None):
     """Per view: (z-depth HxW, posed pinhole, BGR HxWx3): the method's fisheye views, then the OAKs' sensor depth."""
     f = clip[i]
     r = np.load(out_dir / f"{i:06d}.npz")
@@ -70,6 +96,7 @@ def frame_views(clip, tf, views, i, out_dir, chair):
         if n not in views:
             continue
         img = f.image(n)
+        img = colors(img, n, i) if colors else img
         for v in views[n]:
             pv = posed(v, f.cams[n].base_from_optical)
             if "view_T" in r:
@@ -85,7 +112,13 @@ def frame_views(clip, tf, views, i, out_dir, chair):
             cam = replace(f.cams[o])
             cam.base_from_optical = r[f"oak_T_{o}"] if f"oak_T_{o}" in r else tf[i].cams[o].base_from_optical
             d = np.where(chair[o] > 0, 0, d) if o in chair else d
-            out.append((np.nan_to_num(d), cam, f.image(o)))
+            img = f.image(o)
+            out.append((np.nan_to_num(d), cam, colors(img, o, i) if colors else img))
+    if box is not None:  # drop depth inside a box around the chair + rider (base frame)
+        for z, pv, _ in out:
+            P = to_base(z, pv)
+            z[(P[..., 0] > box[0]) & (P[..., 0] < box[1]) & (P[..., 1] > box[2]) & (P[..., 1] < box[3])
+              & (P[..., 2] > box[4]) & (P[..., 2] < box[5])] = 0
     return f, out
 
 
@@ -233,6 +266,9 @@ def main():
     ap.add_argument("--floor-h", type=float, default=0.0,
                     help="not in RammpUI: no edge cut between two points within this many m of the floor (e.g. 0.05)")
     ap.add_argument("--decimation", type=int, default=1, help="PGMDecimation")
+    ap.add_argument("--colors", help="exposure / white balance gains (scripts/color_gains.py), e.g. CLIP/color/gains.npz")
+    ap.add_argument("--chair-box", type=float, nargs=6, metavar=("X0", "X1", "Y0", "Y1", "Z0", "Z1"),
+                    help="also drop depth inside this base-frame box (chair + rider), e.g. -0.55 0.7 -0.4 0.4 0.04 1.6")
     ap.add_argument("--keep-chair", action="store_true", help="don't mask the wheelchair + rider (CLIP/chair_mask)")
     a = ap.parse_args()
     clip, out = Clip(a.clip), Path(a.out)
@@ -244,11 +280,12 @@ def main():
     views, cams, pgm, static = clip_views(clip), shot_cams(), PGM(), bev_static()
     md = Path(a.clip) / "chair_mask"
     chair = {} if a.keep_chair or not md.is_dir() else {p.stem: cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in md.glob("*.png")}
+    colors = Colors(a.colors, clip) if a.colors else None
     title = f"{Path(a.clip).name} / {a.source}"
     pipes = {}
     for i in frames:
-        f, vd = frame_views(clip, tf, views, i, src, chair)
-        strip = feeds(f)
+        f, vd = frame_views(clip, tf, views, i, src, chair, colors, a.chair_box)
+        strip = feeds(f, colors)
         pts = [(to_base(z, pv)[::a.stride, ::a.stride], col[::a.stride, ::a.stride], z[::a.stride, ::a.stride]) for z, pv, col in vd]
         keep = [(zz > a.min_depth) & (zz < a.max_depth) for _, _, zz in pts]
         P = np.concatenate([p[k] for (p, _, _), k in zip(pts, keep)])
