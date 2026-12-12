@@ -227,6 +227,10 @@ def main():
     ap.add_argument("--fe-trans", action="store_true", help="also refine fisheye mount translations")
     ap.add_argument("--prior-rows", type=float, default=Sigmas.prior_rows, help="mount prior row normalisation (0 = off)")
     ap.add_argument("--tag", default="", help="suffix for the output dir")
+    ap.add_argument("--calib", action="store_true", help="geometric calibration stage: mounts (with translation), OAK "
+                    "wobble and poses from epipolar rows, OAK-depth-lifted matches and odometry only (no mono-depth rows)")
+    ap.add_argument("--mounts-from", default=None, help="METHOD under CLIP/out (e.g. a --calib run): take its fisheye "
+                    "mounts (view_T of its first frame) and OAK poses and hold them")
     ap.add_argument("--gate-px", type=float, default=40.0, help="drop matches off by more than this at the initial state")
     a = ap.parse_args()
     t0 = time.time()
@@ -237,14 +241,33 @@ def main():
     print(f"{len(frames)} frames, {rig.V} views, OAKs {oaks}; init from {init}")
     st, ref = init_state(clip, frames, flat, rig, oaks, fes, init, a.perturbed)
     chair = chair_masks(clip.root, flat, oaks)  # dense terms skip the chair body (matches already do)
+    if a.mounts_from:
+        vt = np.load(sorted((Path(a.clip) / "out" / a.mounts_from).glob("[0-9]*.npz"))[0])["view_T"]
+        for j in range(len(fes)):
+            k = int(np.nonzero(rig.fe_of == j)[0][0])
+            st.fe[j] = ref.fe[j] = vt[k] @ np.linalg.inv(flat[k][1].optical_from_view)
+        src = Path(a.clip) / "out" / a.mounts_from
+        for k, i in enumerate(frames):
+            z = np.load(src / f"{i:06d}.npz")
+            for j, o in enumerate(oaks):
+                st.oak[k, j] = ref.oak[k, j] = z[f"oak_T_{o}"]
+        print("mounts and OAK poses from", a.mounts_from, "(held)")
     plane = clip_floor(clip, frames[::max(1, len(frames) // 30)], oaks)
     print("floor:", None if plane is None else (plane[0].round(3), round(float(plane[1]), 3)))
-    pb = Problem(rig, ref, plane=plane, sg=sg, fe_trans=a.fe_trans, odom=Odom(odometry(clip, frames, a.perturbed),
+    pb = Problem(rig, ref, plane=plane, sg=sg, fe_trans=a.fe_trans, hold_mounts=bool(a.mounts_from), odom=Odom(odometry(clip, frames, a.perturbed),
                                                          None if a.no_gyro else gyro_dyaw(clip, frames)))
+    if a.calib:
+        pb.fe_trans, pb.plane = True, None
     if not a.no_matches:
         pb.matches, pb.epi = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st, a.gate_px, a.max_matches,
                                           a.max_epi, a.same_frame_px)
+    if a.calib and pb.matches is not None:
+        pb.matches = pb.matches.select(pb.matches.ca >= rig.V)  # OAK sensor depth only
+        print(f"calib: {len(pb.matches)} OAK-lifted matches")
     for it in range(a.outer):
+        if a.calib:
+            st = solve(st, pb, iters=a.iters)
+            continue
         pb.anchors, pb.floor, pb.overlaps = build_obs(clip, a.model, frames, rig, oaks, st, plane, sg,
                                                       a.anchors_per_frame // max(1, len(oaks)), a.overlaps_per_frame, chair)
         print(f"outer {it}: {0 if pb.anchors is None else len(pb.anchors)} anchors, "
@@ -254,7 +277,7 @@ def main():
         print(f"  odom scale {np.exp(st.k):.4f}, mean OAK correction "
               f"{np.mean([rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames)) for j in range(len(oaks))] or [0]):.2f} deg", flush=True)
 
-    tags = "".join(["_pert" if a.perturbed else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noepi" if not a.max_epi else "", "_noinit" if a.no_init else "",
+    tags = "".join(["_pert" if a.perturbed else "", "_calib" if a.calib else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noepi" if not a.max_epi else "", "_noinit" if a.no_init else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout), a.tag])
     out = Path(a.clip) / "out" / f"C_{a.model}{tags}"
     out.mkdir(parents=True, exist_ok=True)

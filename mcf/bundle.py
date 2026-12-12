@@ -131,7 +131,7 @@ class Sigmas:
     fe_rot: float = 1.5  # deg
     fe_rot_max: float = 3.0  # deg, hard bound on a fisheye's rotation correction
     prior_rows: float = 2000.0  # mount prior weight x sqrt(data rows on that fisheye / this): rows are correlated
-    fe_trans: float = 0.03
+    fe_trans: float = 0.015  # m; only with Problem.fe_trans
     oak_rot: float = 2.0
     oak_trans: float = 0.01
     oak_smooth: float = 2.0  # deg, frame to frame change of the wobble
@@ -464,6 +464,7 @@ class Problem:
     odom: Odom | None = None
     sg: Sigmas = field(default_factory=Sigmas)
     fe_trans: bool = False  # refine fisheye mount translation (else held: it trades off against mono depth offsets)
+    hold_mounts: bool = False  # hold fisheye mounts and OAK poses (already calibrated)
 
 
 def linearize(st, pb, jac=True):
@@ -530,6 +531,8 @@ def solve(st, pb, iters=20, verbose=True):
     held = np.zeros(L.n, bool)
     if not pb.fe_trans:
         held[(L.fe0 + 6 * np.arange(L.n_fe)[:, None] + np.arange(3, 6)).ravel()] = True
+    if pb.hold_mounts:
+        held[L.fe0:L.s0] = True
     for it in range(iters):
         w = np.where(c > 0, 1 / (1 + (r / np.where(c > 0, c, 1)) ** 2), 1.0)
         JtW = (J.T @ sp.diags(w)).tocsr()
