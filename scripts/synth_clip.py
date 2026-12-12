@@ -2,7 +2,10 @@
 """A tiny analytic clip for integration tests: a box room with a few boxes, the real rig mounts, exact GT,
 OAK sensor depth with noise, wobble-perturbed poses, and a fake 'model' (GT x per-view scale/tilt + noise).
 
-  python scripts/synth_clip.py OUT --mounts cameras.yaml [--frames 12]
+  python scripts/synth_clip.py OUT --mounts cameras.yaml [--frames 12] [--odom-scale 1.18 --odom-drift 3]
+
+--odom-scale/--odom-drift corrupt the wheel odometry like the chair's (reads long, yaw drifts deg per metre);
+records then carry the true pose as gt_world_from_base, and imu.gyro the true yaw rate (+ noise).
 """
 
 import argparse
@@ -70,6 +73,8 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--mounts", required=True)
     ap.add_argument("--frames", type=int, default=12)
+    ap.add_argument("--odom-scale", type=float, default=1.0)
+    ap.add_argument("--odom-drift", type=float, default=0.0, help="odometry yaw drift, deg per metre")
     a = ap.parse_args()
     import yaml
     m = yaml.safe_load(Path(a.mounts).read_text())["mounts"]["ros__parameters"]
@@ -88,9 +93,19 @@ def main():
     w = ClipWriter(a.out, meta)
     wob_records = []
     views = rig_views(fe)
+    odom_rng = np.random.default_rng(1)
     for i in range(a.frames):
         th = 0.15 * i
         world_from_base = se3(Rotation.from_euler("z", th).as_matrix(), [0.4 * np.sin(th), -0.3 + 0.3 * np.cos(th), 0])
+        odom = world_from_base
+        if a.odom_scale != 1.0 or a.odom_drift:
+            if i > 0:
+                rel = np.linalg.inv(prev_true) @ world_from_base
+                dist = np.linalg.norm(rel[:3, 3])
+                rel[:3, 3] *= a.odom_scale
+                rel[:3, :3] = Rotation.from_euler("z", a.odom_drift * dist, degrees=True).as_matrix() @ rel[:3, :3]
+                odom = prev_odom @ rel
+            prev_true, prev_odom = world_from_base, odom
         cams = {}
         for n, c in fe.items():
             img, rng_ = render(c, world_from_base, True)
@@ -100,7 +115,9 @@ def main():
         noisy[rng.random(z.shape) < 0.05] = 0
         cams["scene_camera"] = {"image": img, "gt": z, "base_from_optical": oak.base_from_optical,
                                 "depth": (np.clip(noisy, 0, 60) * 1000).astype(np.uint16)}
-        w.add(float(i) * 0.2, world_from_base, None, cams)
+        extra = {"gt_world_from_base": world_from_base.tolist()} if a.odom_scale != 1.0 or a.odom_drift else {}
+        imu = {"gyro": [0.0, 0.0, 0.15 / 0.2 + odom_rng.normal(0, 0.005)]}
+        w.add(float(i) * 0.2, odom, imu, cams, **extra)
         wob = se3(Rotation.from_euler("xyz", 2 * np.sin([i * 0.9, i * 1.3, i * 0.7]), degrees=True).as_matrix(),
                   0.003 * np.sin([i, i * 1.7, i * 0.5]))
         rec = {"t": float(i) * 0.2, "odom_from_base": world_from_base.tolist(), "imu": None,

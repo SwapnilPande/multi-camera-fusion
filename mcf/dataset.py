@@ -83,10 +83,10 @@ class ClipWriter:
         self.f = open(self.root / "frames.jsonl", "w")
         self.n = 0
 
-    def add(self, t, odom_from_base, imu, cams):
+    def add(self, t, odom_from_base, imu, cams, **extra):
         """cams: name -> {"image": BGR or jpeg bytes, "depth": uint16 mm | png bytes | None,
-        "gt": float32 | None, "base_from_optical": 4x4}"""
-        rec = {"t": t, "odom_from_base": np.asarray(odom_from_base).tolist(), "imu": imu, "cams": {}}
+        "gt": float32 | None, "base_from_optical": 4x4}; extra: more record fields (e.g. gt_world_from_base)"""
+        rec = {"t": t, "odom_from_base": np.asarray(odom_from_base).tolist(), "imu": imu, "cams": {}, **extra}
         for name, c in cams.items():
             e = {"base_from_optical": np.asarray(c["base_from_optical"]).tolist(), "depth": None, "gt_depth": None}
             e["image"] = self._put(f"images/{name}/{self.n:06d}.jpg", c["image"])

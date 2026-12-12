@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Approach C: depth-prior bundle adjustment over the whole clip (mcf/bundle.py).
+
+  python scripts/match_clip.py CLIP --model M [--perturbed]          (GPU; writes CLIP/matches/matches.npz)
+  python scripts/run_c.py CLIP --model M [--perturbed] [--holdout scene_camera]
+
+Initialises from approach A's output if present (CLIP/out/A_<model>[_pert][_wob][_no-x]: scale params, OAK poses,
+fisheye_T.json), else from the raw prediction; poses from odometry. Writes CLIP/out/C_<model>[_tags]/<i>.npz with
+`views` (V,H,W) float16 corrected z-depth, `view_T` (V,4,4) base_from_optical, `oak_T_<oak>`, `world_from_base`,
+`params` (V,3); plus summary.json (odom scale, fisheye corrections, OAK corrections, residual stats).
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mcf.bundle import (Corr, FloorObs, Odom, Problem, Rig, Sigmas, State, cam_T, linearize, log_grad,  # noqa: E402
+                        make_anchors, make_floor, norm_xy, rays, residual_stats, solve)
+from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
+from mcf.views import rig_views  # noqa: E402
+from run_a import clip_floor  # noqa: E402
+
+
+def setup(clip_dir, model, perturbed, holdout=(), frames_slice=None):
+    """Clip, frame indices, flat view list, Rig, OAK names, fisheye names, approach-A init dir (or None)."""
+    clip = Clip(clip_dir, "frames_wobble.jsonl" if perturbed else "frames.jsonl")
+    pred_dir = Path(clip_dir) / "pred" / model
+    frames = sorted(int(p.stem) for p in pred_dir.glob("*.npz"))
+    if frames_slice:
+        frames = frames[slice(*[int(x) if x else None for x in frames_slice.split(":")])]
+    f0 = clip[frames[0]]
+    fes = [n for n in FISHEYES if n in f0.cams]
+    views = rig_views({n: f0.cams[n] for n in fes})
+    flat = [(n, v) for n in fes for v in views[n]]
+    oaks = [o for o in OAKS if o in f0.cams and o not in holdout]
+    cams = [v for _, v in flat] + [f0.cams[o] for o in oaks]
+    rig = Rig(np.array([[c.K[0, 0], c.K[1, 1], c.K[0, 2], c.K[1, 2]] for c in cams]),
+              np.array([[c.width, c.height] for c in cams]), np.array([fes.index(n) for n, _ in flat]),
+              np.stack([v.optical_from_view[:3, :3] for _, v in flat]))
+    tags = "_pert" if perturbed else ""
+    hold = "".join(f"_no-{h.split('_')[0]}" for h in holdout)
+    init = next((d for d in [Path(clip_dir) / "out" / f"A_{model}{tags}{w}{hold}" for w in ("_wob_fe", "_wob", "")]
+                 if (d / f"{frames[-1]:06d}.npz").exists()), None)
+    return clip, frames, flat, rig, oaks, fes, init
+
+
+def init_state(clip, frames, flat, rig, oaks, fes, init):
+    """(initial State, reference State = recorded mounts / OAK poses used as prior centres)."""
+    recs = [clip[i] for i in frames]
+    O = np.stack([f.odom_from_base for f in recs])
+    W = np.linalg.inv(O[0]) @ O
+    fe = np.stack([recs[0].cams[n].base_from_optical for n in fes])
+    oak = np.stack([[f.cams[o].base_from_optical for o in oaks] for f in recs]).reshape(len(frames), len(oaks), 4, 4)
+    ref = State(W, fe, oak, np.zeros((len(frames), rig.V, 3)))
+    st = ref.copy()
+    if init is not None:
+        if (init / "fisheye_T.json").exists():
+            T = json.loads((init / "fisheye_T.json").read_text())
+            st.fe = np.stack([np.array(T[n]) if n in T else st.fe[j] for j, n in enumerate(fes)])
+        for k, i in enumerate(frames):
+            r = np.load(init / f"{i:06d}.npz")
+            st.s[k] = r["params"]
+            for j, o in enumerate(oaks):
+                if f"oak_T_{o}" in r:
+                    st.oak[k, j] = r[f"oak_T_{o}"]
+    return st, ref
+
+
+def load_pred(clip, model, i):
+    return np.load(clip.root / "pred" / model / f"{i:06d}.npz")["views"].astype(np.float32)
+
+
+def load_matches(clip, model, frames, flat, rig, oaks, sg, st, gate_px=40.0):
+    """CLIP/matches/matches.npz -> Corr rows (source = the side with depth; OAK sensor depth preferred)."""
+    p = clip.root / "matches" / "matches.npz"
+    if not p.exists():
+        print("no matches at", p)
+        return None
+    m = np.load(p)
+    names = [v.name for _, v in flat] + oaks
+    cmap = np.array([names.index(n) if n in names else -1 for n in m["cams"]])
+    fmap = {i: k for k, i in enumerate(frames)}
+    fa = np.array([fmap.get(i, -1) for i in m["fa"]])
+    fb = np.array([fmap.get(i, -1) for i in m["fb"]])
+    ca, cb = cmap[m["ca"]], cmap[m["cb"]]
+    keep = (fa >= 0) & (fb >= 0) & (ca >= 0) & (cb >= 0)
+    fa, fb, ca, cb, uva, uvb = fa[keep], fb[keep], ca[keep], cb[keep], m["uva"][keep], m["uvb"][keep]
+    # depth at both ends
+    da, db = np.zeros(len(fa)), np.zeros(len(fa))
+    for k, i in enumerate(frames):
+        pred, fr = load_pred(clip, model, i), clip[i]
+        dep = [fr.depth(o) for o in oaks]
+        for f_, c_, uv, out in ((fa, ca, uva, da), (fb, cb, uvb, db)):
+            for c in np.unique(c_[f_ == k]):
+                sel = (f_ == k) & (c_ == c)
+                img = pred[c] if c < rig.V else dep[c - rig.V]
+                if img is None:
+                    continue
+                h, w = img.shape
+                u = np.clip(np.round(uv[sel, 0]).astype(int), 0, w - 1)
+                v = np.clip(np.round(uv[sel, 1]).astype(int), 0, h - 1)
+                out[sel] = img[v, u]
+    ok_a = (da > 0.3) & (da < 20) & ((ca < rig.V) | (da < 6))
+    ok_b = (db > 0.3) & (db < 20) & ((cb < rig.V) | (db < 6))
+    swap = (~ok_a & ok_b) | ((cb >= rig.V) & ok_b & (ca < rig.V))  # lift from the side with (metric) depth
+    fa, fb = np.where(swap, fb, fa), np.where(swap, fa, fb)
+    ca, cb = np.where(swap, cb, ca), np.where(swap, ca, cb)
+    uva, uvb = np.where(swap[:, None], uvb, uva), np.where(swap[:, None], uva, uvb)
+    da, db = np.where(swap, db, da), np.where(swap, da, db)
+    db = np.where((db > 0.3) & (db < 20), db, 0.0)
+    good = (da > 0.3) & (da < 20)
+    n = len(fa)
+    c = Corr(fa, ca, rays(rig, ca, uva), da, norm_xy(rig, ca, uva), fb, cb, uvb.astype(float), db,
+             norm_xy(rig, cb, uvb), np.full(n, 1 / sg.px), np.full(n, 1 / sg.logd), np.zeros((n, 2))).select(good)
+    r = linearize(st, Problem(rig, st, matches=c, sg=sg), jac=False)[0][:3 * len(c)].reshape(-1, 3)
+    inl = np.linalg.norm(r[:, :2], axis=1) * sg.px < gate_px
+    print(f"matches: {len(m['fa'])} stored, {len(c)} with depth, {inl.sum()} within {gate_px:.0f} px at init")
+    return c.select(inl)
+
+
+def build_obs(clip, model, frames, rig, oaks, st, plane, sg, n_anchor):
+    anchors, floor = [], []
+    for k, i in enumerate(frames):
+        pred, fr = load_pred(clip, model, i), clip[i]
+        valid = pred > 0.05
+        for j, o in enumerate(oaks):
+            z = fr.depth(o)
+            if z is None:
+                continue
+            a = make_anchors(rig, st, k, j, z, pred, valid, sg.anchor, n_max=n_anchor)
+            if a is not None:
+                anchors.append(a)
+            if plane is not None:
+                floor.append(make_floor(rig, st, k, rig.V + j, z, (z > 0.1) & (z < 6), plane, sg.floor, step=8))
+        if plane is not None:
+            floor += [make_floor(rig, st, k, c, pred[c], valid[c], plane, sg.floor) for c in range(rig.V)]
+    floor = [f for f in floor if f is not None]
+    return (Corr.cat(anchors) if anchors else None), (FloorObs.cat(floor) if floor else None)
+
+
+def gyro_dyaw(clip, frames):
+    recs = [clip.records[i] for i in frames]
+    if not all(r.get("imu") and r["imu"].get("gyro") for r in recs):
+        return None
+    g = np.array([r["imu"]["gyro"][2] for r in recs])
+    t = np.array([r["t"] for r in recs])
+    return 0.5 * (g[1:] + g[:-1]) * np.diff(t)
+
+
+def rot_deg(R):
+    return float(np.degrees(np.linalg.norm(Rotation.from_matrix(R).as_rotvec())))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("clip")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--holdout", action="append", default=[], help="OAK not used at all (for scoring)")
+    ap.add_argument("--perturbed", action="store_true", help="sim: use frames_wobble.jsonl (perturbed poses)")
+    ap.add_argument("--frames", default=None, help="slice a:b:c")
+    ap.add_argument("--no-init", action="store_true", help="ignore approach A's output")
+    ap.add_argument("--no-matches", action="store_true", help="ablation: OAK anchors, floor, odom and priors only")
+    ap.add_argument("--no-gyro", action="store_true")
+    ap.add_argument("--outer", type=int, default=3, help="re-assign anchors/floor this many times")
+    ap.add_argument("--iters", type=int, default=15)
+    ap.add_argument("--anchors-per-frame", type=int, default=3000)
+    a = ap.parse_args()
+    t0 = time.time()
+    sg = Sigmas()
+    clip, frames, flat, rig, oaks, fes, init = setup(a.clip, a.model, a.perturbed, a.holdout, a.frames)
+    if a.no_init:
+        init = None
+    print(f"{len(frames)} frames, {rig.V} views, OAKs {oaks}; init from {init}")
+    st, ref = init_state(clip, frames, flat, rig, oaks, fes, init)
+    plane = clip_floor(clip, frames[::max(1, len(frames) // 30)], oaks)
+    print("floor:", None if plane is None else (plane[0].round(3), round(float(plane[1]), 3)))
+    pb = Problem(rig, ref, plane=plane, sg=sg, odom=Odom(np.stack([clip[i].odom_from_base for i in frames]),
+                                                         None if a.no_gyro else gyro_dyaw(clip, frames)))
+    if not a.no_matches:
+        pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st)
+    for it in range(a.outer):
+        pb.anchors, pb.floor = build_obs(clip, a.model, frames, rig, oaks, st, plane, sg,
+                                         a.anchors_per_frame // max(1, len(oaks)))
+        print(f"outer {it}: {0 if pb.anchors is None else len(pb.anchors)} anchors, "
+              f"{0 if pb.floor is None else len(pb.floor.f)} floor points", flush=True)
+        st = solve(st, pb, iters=a.iters)
+        print(f"  odom scale {np.exp(st.k):.4f}, mean OAK correction "
+              f"{np.mean([rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames)) for j in range(len(oaks))] or [0]):.2f} deg", flush=True)
+
+    tags = "".join(["_pert" if a.perturbed else "", "_nomatch" if a.no_matches else "", "_noinit" if a.no_init else "",
+                    "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
+    out = Path(a.clip) / "out" / f"C_{a.model}{tags}"
+    out.mkdir(parents=True, exist_ok=True)
+    V = rig.V
+    for k, i in enumerate(frames):
+        pred = load_pred(clip, a.model, i)
+        h, w = pred.shape[1:]
+        v, u = np.mgrid[0:h, 0:w]
+        R, t = cam_T(st, rig, np.full(V, k), np.arange(V))
+        view_T = np.tile(np.eye(4), (V, 1, 1))
+        view_T[:, :3, :3], view_T[:, :3, 3] = R, t
+        fixed = []
+        for c in range(V):
+            x, y = 2 * u / (rig.size[c, 0] - 1) - 1, 2 * v / (rig.size[c, 1] - 1) - 1
+            fixed.append(pred[c] * np.exp(st.s[k, c, 0] + st.s[k, c, 1] * x + st.s[k, c, 2] * y))
+        np.savez(out / f"{i:06d}.npz", views=np.stack(fixed).astype(np.float16), view_T=view_T, params=st.s[k],
+                 world_from_base=st.W[k], **{f"oak_T_{o}": st.oak[k, j] for j, o in enumerate(oaks)})
+    fe_corr = {}
+    for j, n in enumerate(fes):
+        C = st.fe[j] @ np.linalg.inv(ref.fe[j])
+        fe_corr[n] = {"rot_deg": rot_deg(C[:3, :3]), "rotvec_deg": np.degrees(Rotation.from_matrix(C[:3, :3]).as_rotvec()).round(3).tolist(),
+                      "trans_m": (st.fe[j, :3, 3] - ref.fe[j, :3, 3]).round(4).tolist()}
+    summary = {"odom_scale": float(np.exp(st.k)), "frames": len(frames), "init": str(init),
+               "fisheye_corrections": fe_corr,
+               "oak_corrections_deg": {o: [rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames))]
+                                       for j, o in enumerate(oaks)},
+               "residuals": residual_stats(st, pb), "sigmas": vars(sg), "seconds": time.time() - t0}
+    (out / "summary.json").write_text(json.dumps(summary, indent=1))
+    print(f"odom scale {summary['odom_scale']:.4f}; fisheye corrections (deg) "
+          f"{ {n: round(c['rot_deg'], 2) for n, c in fe_corr.items()} }; {summary['seconds']:.0f} s -> {out}")
+
+
+if __name__ == "__main__":
+    main()
