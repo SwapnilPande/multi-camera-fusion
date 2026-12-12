@@ -5,6 +5,7 @@
            one grid mesh per view, a vertex per depth texel, a vertex is dropped when its depth is outside
            [min, max] or when a nearer 6-neighbour is more than edge_cm * step away in 3D (far side of a jump);
            every triangle touching a dropped vertex goes. Rasterised with OpenGL (EGL; Mesa llvmpipe works).
+  The wheelchair + rider (CLIP/chair_mask) are masked out unless --keep-chair.
   The OAKs' sensor depth goes in too (placed by the method's corrected OAK pose, else the wobbly TF pose).
   bev    - top-down orthographic map, coloured by horizontal distance to the chair footprint
            (floor points dimmed, highest point wins).
@@ -60,7 +61,7 @@ def feeds(frame):
     return np.vstack([np.hstack(tiles[:4]), np.hstack(tiles[4:])])
 
 
-def frame_views(clip, tf, views, i, out_dir):
+def frame_views(clip, tf, views, i, out_dir, chair):
     """Per view: (z-depth HxW, posed pinhole, BGR HxWx3): the method's fisheye views, then the OAKs' sensor depth."""
     f = clip[i]
     r = np.load(out_dir / f"{i:06d}.npz")
@@ -75,12 +76,15 @@ def frame_views(clip, tf, views, i, out_dir):
                 pv.base_from_optical = r["view_T"][k]
             z = r["views"][k].astype(np.float32)
             z[~v.valid | ~np.isfinite(z)] = 0
+            if n in chair:
+                z[v.sample(chair[n], cv2.INTER_NEAREST) > 0] = 0
             out.append((z, pv, v.sample(img)))
             k += 1
     for o in OAKS:  # sensor depth, at the method's corrected pose, else the (wobbly) TF pose
         if o in f.cams and (d := f.depth(o)) is not None:
             cam = replace(f.cams[o])
             cam.base_from_optical = r[f"oak_T_{o}"] if f"oak_T_{o}" in r else tf[i].cams[o].base_from_optical
+            d = np.where(chair[o] > 0, 0, d) if o in chair else d
             out.append((np.nan_to_num(d), cam, f.image(o)))
     return f, out
 
@@ -220,6 +224,7 @@ def main():
     ap.add_argument("--min-depth", type=float, default=0.05)
     ap.add_argument("--edge-cm", type=float, default=3.0, help="PGMMaxEdgeStretchCM (cm per grid step)")
     ap.add_argument("--decimation", type=int, default=1, help="PGMDecimation")
+    ap.add_argument("--keep-chair", action="store_true", help="don't mask the wheelchair + rider (CLIP/chair_mask)")
     a = ap.parse_args()
     clip, out = Clip(a.clip), Path(a.out)
     wob = Path(a.clip) / "frames_wobble.jsonl"
@@ -228,10 +233,12 @@ def main():
     src = Path(a.clip) / "out" / a.source
     frames = [a.frame] if a.frame is not None else sorted(int(p.stem) for p in src.glob("[0-9]*.npz"))
     views, cams, pgm, static = clip_views(clip), shot_cams(), PGM(), bev_static()
+    md = Path(a.clip) / "chair_mask"
+    chair = {} if a.keep_chair or not md.is_dir() else {p.stem: cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in md.glob("*.png")}
     title = f"{Path(a.clip).name} / {a.source}"
     pipes = {}
     for i in frames:
-        f, vd = frame_views(clip, tf, views, i, src)
+        f, vd = frame_views(clip, tf, views, i, src, chair)
         strip = feeds(f)
         pts = [(to_base(z, pv)[::a.stride, ::a.stride], col[::a.stride, ::a.stride], z[::a.stride, ::a.stride]) for z, pv, col in vd]
         keep = [(zz > a.min_depth) & (zz < a.max_depth) for _, _, zz in pts]
