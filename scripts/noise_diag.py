@@ -4,7 +4,7 @@ and how much of it is high-frequency (speckle) vs low-frequency (shape / scale b
 
   python scripts/noise_diag.py CLIP METHOD [--every 4]
 
-Per pixel e = log(pred / gt) (chair masked). Reports, per category: share of pixels, median |e|,
+Per pixel e = log(pred / gt) (chair masked). Coverage = share of GT pixels with a prediction. Reports, per category: share of pixels, median |e|,
 share of pixels with |e| > 10% ("outliers") and that category's share of all outliers.
 hf / lf: |e - blur(e)| vs |blur(e)| on smooth GT pixels (Gaussian sigma 6 px).
 The OAK sensor depth vs OAK GT is reported too (what the OAK points add).
@@ -47,6 +47,7 @@ def main():
     chair = {p.stem: cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0 for p in md.glob("*.png")} if md.is_dir() else {}
     cols = {k: [] for k in ("e", "edge", "z", "row", "cam", "hf", "lf")}
     oak = {o: [] for o in OAKS}
+    n_gt = 0
     frames = [i for i in sorted(int(p.stem) for p in src.glob("[0-9]*.npz"))
               if all(clip[i].gt(n) is not None for n in views)][::a.every]
     for i in frames:
@@ -54,9 +55,11 @@ def main():
         D = np.load(src / f"{i:06d}.npz")["views"].astype(np.float32)
         for (n, k, v), d in zip(flat, D):
             g = view_gt(v, f.gt(n))
-            ok = v.valid & (d > 0.05) & (g > 0.1) & (g < 8) & np.isfinite(d)
+            gok = v.valid & (g > 0.1) & (g < 8)
             if n in chair:
-                ok &= ~(v.sample(chair[n].astype(np.uint8), cv2.INTER_NEAREST) > 0)
+                gok &= ~(v.sample(chair[n].astype(np.uint8), cv2.INTER_NEAREST) > 0)
+            ok = gok & (d > 0.05) & np.isfinite(d)
+            n_gt += gok.sum()
             e = np.where(ok, np.log(np.maximum(d, 1e-3) / np.maximum(g, 1e-3)), 0).astype(np.float32)
             edge = edge_band(g)
             w = cv2.GaussianBlur(ok.astype(np.float32), (0, 0), 6)
@@ -75,7 +78,9 @@ def main():
     C = {c: np.concatenate(v) for c, v in cols.items()}
     ae = np.abs(C["e"])
     out = ae > np.log(1.10)
-    print(f"{a.method}: {len(ae):,} px, median |e| {np.median(ae):.3f}, outliers(>10%) {out.mean():.1%}")
+    print(f"{a.method}: {len(ae):,} px, median |e| {np.median(ae):.3f}, mean rel {np.mean(np.expm1(ae)):.4f}, "
+          f"outliers(>10%) {out.mean():.1%}")
+    print(f" coverage of GT pixels {len(ae) / n_gt:.1%}, within 10% of GT {(~out).sum() / n_gt:.1%}")
 
     def row(name, m):
         print(f"  {name:<16} px {m.mean():6.1%}  med {np.median(ae[m]):.3f}  out {out[m].mean():6.1%}  "
