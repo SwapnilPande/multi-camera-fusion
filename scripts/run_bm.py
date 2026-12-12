@@ -137,13 +137,18 @@ class Sparse:
 
     def gate(self, f, c, ref, tol, min_pts=20):
         """Drop frame f / view c points whose log depth ratio to the reference (H,W) depth is more than tol from the
-        view's median ratio (the reference's scale may be off; its shape is trusted)."""
+        view's offset: the offset in [-0.4, 0.4] with the most points within tol, ties to 0 (the reference's scale may
+        be off, its shape is trusted; a median offset follows aliased matches on repetitive texture)."""
         s = np.nonzero((self.f == f) & (self.c == c))[0]
         u = np.clip(np.round(self.u[s]).astype(int), 0, ref.shape[1] - 1)
         v = np.clip(np.round(self.v[s]).astype(int), 0, ref.shape[0] - 1)
         r = ref[v, u]
         lr = np.log(self.z[s] / np.maximum(r, 1e-6))
-        off = np.median(lr[r > 0]) if (r > 0).sum() >= min_pts else 0.0
+        off = 0.0
+        if (r > 0).sum() >= min_pts:
+            grid = np.round(np.arange(-0.4, 0.401, 0.02), 2)
+            n = [(np.abs(lr[r > 0] - o) < tol).sum() for o in grid]
+            off = grid[np.lexsort((np.abs(grid), -np.array(n)))[0]]
         bad = s[~((r > 0) & (np.abs(lr - off) < tol))]
         self.select(np.isin(np.arange(len(self.z)), bad, invert=True))
         return len(s) - len(bad)
