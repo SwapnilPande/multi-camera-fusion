@@ -56,10 +56,11 @@ class Frame:
 
 
 class Clip:
-    def __init__(self, root):
+    def __init__(self, root, frames="frames.jsonl"):
+        """frames: which record file to use (sim clips also have frames_wobble.jsonl: perturbed poses)."""
         self.root = Path(root)
         self.meta = json.loads((self.root / "meta.json").read_text())
-        self.records = [json.loads(l) for l in (self.root / "frames.jsonl").read_text().splitlines() if l]
+        self.records = [json.loads(l) for l in (self.root / frames).read_text().splitlines() if l]
 
     def __len__(self):
         return len(self.records)
