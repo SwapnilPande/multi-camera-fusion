@@ -60,6 +60,11 @@ but carve thin near obstacles (chair legs) unless guarded — not the default. E
   pixels) abs_rel 0.022 vs 0.073 for T+C. Used directly in T (`run_t --stereo NAME --stereo-direct --stereo-fine 8`):
   89.4% of all pixels within 10% of GT vs 81.3% (sim_indoor frames 0-8). Fused with stereo: 5.1% outliers. Slow
   (~87 s/frame); not yet run on every frame or on sim_indoor2. Notes below kept for history.
+- [x] **Full sim_indoor clip, stereo direct + fusion** (2026-12-12; % of all GT pixels within 10% / >10% outliers
+  among covered / held-out scene OAK abs_rel): T+C 83.2% / 16.8% / 0.161; T stereo direct 90.6% / 9.4% / 0.147
+  (views abs_rel 0.047, seam 0.004); + fusion with stereo 81.7% / **5.5%** / **0.078** at 86.4% coverage (abs_rel 0.039);
+  + `--fill agreed` 86.0% / 6.3% / 0.094 at 91.8% coverage (best balance); `--fill all` 90.4% / 9.6% / 0.128 (the
+  fusion holes are where stereo direct is wrong, so filling them back gains nothing).
 - [ ] **RammpUI PGM edge cut** tears ~40% of the depth beyond 1.5 m (3 cm/px vs grazing floors): the speckled holes.
   Proposal for `RammsPGM.ush`: don't cut between two floor points (render_videos `--floor-h 0.05` shows it), or a
   depth-relative cut. UI-side change, not in the depth.

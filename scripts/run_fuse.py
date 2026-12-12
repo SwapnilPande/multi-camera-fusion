@@ -44,7 +44,8 @@ def fuse(images, voxel, trunc, max_depth):
     vbg = o3d.t.geometry.VoxelBlockGrid(("tsdf", "weight"), (o3c.float32, o3c.float32), ((1), (1)),
                                         voxel, 16, 60000, CPU)
     for z, K, T, reps in images:
-        if not (z > 0).any():  # Open3D aborts on an image that touches no block
+        zs = z[::4, ::4]  # compute_unique_block_coordinates samples every 4th pixel (stride=4)
+        if not ((zs > 0) & (zs < max_depth)).any():  # Open3D aborts on an image that touches no block
             continue
         depth = o3d.t.geometry.Image(tensor(z.astype(np.float32), o3c.float32))
         Kt, Et = tensor(K), tensor(np.linalg.inv(T))
