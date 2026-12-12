@@ -13,8 +13,8 @@ specifically wants **matching between cameras and with the OAK-Ds** exploited. F
   `views` (V,H,W) z-depth for the rig views (`mcf/views.py`, order FISHEYES x LAYOUT, 640x400), OAK colour preds.
 - Matches: `CLIP/matches/matches.npz` from `scripts/match_clip.py` (DISK + LightGlue; fisheye views and OAK
   colour images, same frame and across frames). Reuse it; add a dense matcher (RoMa/MASt3R) only as an option.
-  Rig-view pixels depend on the mounts, so lay out views (and read `pred/`) with the same frames file the
-  matches used (`info["frames_file"]`); mixing them gives a fake ~1 deg per-fisheye bias.
+  ONE view layout everywhere: `mcf.views.clip_views(clip)` (nominal meta mounts, independent of the frames
+  file); place views per frame with `posed(view, frame.cams[n].base_from_optical)`. Never `rig_views(f.cams)`.
 - Output: `CLIP/out/<METHOD>/<i>.npz` with `views` (V,H,W) float16 z-depth, `view_T` (V,4,4) base_from_optical,
   `oak_T_<oak>` (4,4) per OAK, optional `world_from_base`. Method names: `<letter><short>_<model>[_tags]`.
 - Score: `scripts/evaluate.py CLIP METHOD` (views vs GT, held-out OAK, seams) and `scripts/eval_poses.py`
