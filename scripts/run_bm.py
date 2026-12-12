@@ -53,7 +53,7 @@ class Sparse:
     """Sparse metric z-depth points on the fisheye views from the clip's matches: arrays f, c, u, v, z, src
     (src 0 = triangulated, 1 = OAK depth transfer)."""
 
-    def __init__(self, clip, flat, kinds, holdout, min_conf=0.5, min_angle=2.0, max_gap=0.03, max_z=8.0,
+    def __init__(self, clip, flat, kinds, holdout, masks, min_conf=0.5, min_angle=2.0, max_gap=0.03, max_z=8.0,
                  temporal=True):
         z = np.load(Path(clip.root) / "matches" / "matches.npz")
         names = list(z["cams"])
@@ -97,6 +97,8 @@ class Sparse:
                     D = clip[key[0]].depth(names[key[1]])
                     if D is None:
                         continue
+                    if names[key[1]] in masks:
+                        D = np.where(masks[names[key[1]]], 0, D)
                     d = robust_depth(D, uo[s])
                     ok = d > 0
                     To, Tf = T(key[0], key[1]), T(key[2], key[3])
@@ -115,6 +117,11 @@ class Sparse:
         self.u, self.v = uv[:, 0], uv[:, 1]
         self.z = cat([r[3] for r in rows])
         self.src = cat([np.full(len(r[3]), r[4]) for r in rows]).astype(int)
+        if masks:  # drop points on chair / rider pixels of the views
+            m = np.array([masks.get(v.name, np.zeros(v.valid.shape, bool)) for _, v in flat])
+            on = m[self.c, np.clip(np.round(self.v).astype(int), 0, m.shape[1] - 1),
+                   np.clip(np.round(self.u).astype(int), 0, m.shape[2] - 1)]
+            self.select(~on)
 
     @classmethod
     def from_t(cls, path):
@@ -188,6 +195,17 @@ def robust_depth(D, uv, rel=0.05):
     return np.where((lo > 0.1) & (hi < lo * (1 + rel)), np.median(nb, 1), 0.0)
 
 
+def masks_for(clip_root, flat, dilate=9):
+    """Dilated chair / rider masks {view name | OAK name: bool image} from CLIP/chair_mask ({} if none)."""
+    md = Path(clip_root) / "chair_mask"
+    raw = {p.stem: cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0 for p in md.glob("*.png")} if md.is_dir() else {}
+    k = np.ones((dilate, dilate), np.uint8)
+    out = {v.name: cv2.dilate(v.sample(raw[n].astype(np.uint8), cv2.INTER_NEAREST), k) > 0
+           for n, v in flat if n in raw}
+    out.update({o: cv2.dilate(m.astype(np.uint8), k) > 0 for o, m in raw.items() if o not in FISHEYES})
+    return out
+
+
 def to_size(x, W, H):
     """An OAK item resampled to W x H (the model call needs one image size): image, K, sensor depth."""
     h, w = x[1].shape[:2]
@@ -225,6 +243,8 @@ def main():
                     help="two passes: drop sparse points off the no-sparse pass by more than this |log| (0 = off)")
     ap.add_argument("--poses-from", default=None, help="method under CLIP/out whose view_T / oak_T_* are the given poses")
     ap.add_argument("--oak-pose", choices=["free", "given"], default="given")
+    ap.add_argument("--view-pose", choices=["given", "pred"], default="given",
+                    help="view_T written out: the input poses, or MapAnything's own estimate of them")
     ap.add_argument("--free-oak", action="append", default=[], help="this OAK's pose is free (others as --oak-pose)")
     ap.add_argument("--past", type=int, default=0, help="also feed the fisheye views of N earlier frames")
     ap.add_argument("--stride", type=int, default=2, help="frame gap between past frames")
@@ -244,14 +264,15 @@ def main():
     tags = "".join(["_" + src, f"_g{a.gate:g}" if a.gate else "", f"_oak{a.oak_pose}",
                     "".join(f"_free-{o.split('_')[0]}" for o in a.free_oak if a.oak_pose == "given"),
                     f"_past{a.past}" if a.past else "", "" if a.long == 518 else f"_L{a.long}",
-                    f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", "_pert" if a.perturbed else "",
+                    f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", "_vpred" if a.view_pose == "pred" else "", "_pert" if a.perturbed else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     out = Path(a.clip) / "out" / f"BM_mapanything{tags}"
     out.mkdir(parents=True, exist_ok=True)
     views = clip_views(clip)
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
     nv, V = (len(views[flat[0][0]]) if flat else 1), len(flat)
-    sp = Sparse.from_t(a.t_sparse) if a.t_sparse else Sparse(clip, flat, kinds, a.holdout) if kinds else None
+    masks = masks_for(a.clip, flat)
+    sp = Sparse.from_t(a.t_sparse) if a.t_sparse else Sparse(clip, flat, kinds, a.holdout, masks) if kinds else None
     if sp:
         print(f"sparse points: {sp.counts()}", flush=True)
     pose_src = Path(a.clip) / "out" / a.poses_from if a.poses_from else None
@@ -275,6 +296,8 @@ def main():
         world = np.linalg.inv(odom(clip, i))  # world = this frame's base_link
         cur = views_of(i, np.eye(4), a.holdout)
         H, W = cur[0][1].shape[:2]
+        cur = [(*x[:4], np.where(masks[x[0]], 0, x[4]), x[5]) if (x[5] and x[4] is not None and x[0] in masks) else x
+               for x in cur]  # no OAK depth on the chair / rider
         cur = [to_size(x, W, H) for x in cur]
         items = [(x, i, k) for k, x in enumerate(cur)]  # (item, frame, index in frame_views)
         for p in range(1, a.past + 1):
@@ -297,6 +320,8 @@ def main():
         dt, vram = dt + t, max(vram, g)
         depth = np.zeros((V, H, W), np.float16)
         oak_T = {}
+        given = np.array([x[3] for x in cur[:V]]).reshape(V, 4, 4)
+        pred = given if c2w is None else c2w[:V]
         for q, ((x, fr, k), (d, _)) in enumerate(zip(items, res)):
             if fr != i:
                 continue
@@ -305,8 +330,8 @@ def main():
                 oak_T[f"oak_depth_{x[0]}"] = np.nan_to_num(d, nan=0, posinf=0, neginf=0).astype(np.float16)
             else:
                 depth[k] = np.nan_to_num(d, nan=0, posinf=0, neginf=0)
-        np.savez_compressed(out / f"{i:06d}.npz", views=depth, view_T=np.array([x[3] for x in cur[:V]]).reshape(V, 4, 4),
-                            **oak_T)
+        np.savez_compressed(out / f"{i:06d}.npz", views=depth, view_T=pred if a.view_pose == "pred" else given,
+                            view_T_pred=pred, **oak_T)
         nsp = int(sum((sd[q] > 0).sum() for q, (x, _, _) in enumerate(items) if not x[5]) / 4)
         summ["frames"][str(i)] = {"images": len(items), "s": round(dt, 2), "vram_gb": round(vram, 2), "sparse_px": nsp,
                                   "gate_kept": kept}
