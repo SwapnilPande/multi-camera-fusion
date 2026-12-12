@@ -3,10 +3,15 @@
 
   python scripts/run_t.py CLIP --model M [--perturbed] [--holdout scene_camera] [--densify lin field ...]
                           [--calib rot|none] [--mounts-from METHOD] [--no-temporal] [--oak-dense 8] [--reuse-sparse]
+                          [--stereo NAME [--stereo-step 8] [--stereo-sig 0.05] [--stereo-rescale]
+                           [--stereo-direct [--stereo-fine 8]]]
 
 Fisheye mounts: --calib rot (default) re-fits each fisheye's rotation from same-frame cross-fisheye and fisheye<->OAK
 matches; --mounts-from takes another method's view_T. Calibration error vs the true mounts is logged when the clip
-has them (report only). Tags: _nocal, _m<METHOD minus model>, _notemp, _no-<oak>, _od<step>.
+has them (report only). Tags: _nocal, _m<METHOD minus model>, _notemp, _no-<oak>, _od<step>,
+_st<NAME>[r]<step>[s<sig>] (r: per-pair rescaled; dense stereo depth CLIP/stereo/NAME from scripts/run_stereo.py as anchor points on a grid),
+_sd[f<sigma>] (--stereo-direct: output the stereo depth itself where confident, the densified field elsewhere,
+optionally bent toward the stereo depth first with --stereo-fine).
 
 Needs CLIP/pred/<model>/ (scripts/predict_clip.py) and CLIP/matches/matches.npz (scripts/match_clip.py).
 Sparse points (mcf/tri.py) -> CLIP/sparse/T<tags>.npz (k = frame, c = view index, u, v, z view z-depth, sig log-depth
@@ -31,10 +36,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evaluate import view_gt  # noqa: E402
+from run_stereo import load_stereo  # noqa: E402
 
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
 from mcf.tri import (SRC, Gates, apply_view, build_sparse, calib_rows, calibrate_rig, fit_view, kvec,  # noqa: E402
                      merge, oak_grid_points, residual_field, spread_to_siblings)
+from mcf.stereo import fine_field  # noqa: E402
 from mcf.views import clip_views, posed  # noqa: E402
 
 
@@ -192,6 +199,17 @@ def main():
                     help="start from another method's refined fisheye mounts: its CLIP/out/<METHOD>/<frame>.npz view_T")
     ap.add_argument("--oak-dense", type=int, default=0, metavar="STEP",
                     help="also use the anchor OAKs' sensor depth on a STEP px grid as sparse points (not just at matches)")
+    ap.add_argument("--stereo", default=None, metavar="NAME",
+                    help="dense stereo depth CLIP/stereo/NAME (scripts/run_stereo.py) as anchor points")
+    ap.add_argument("--stereo-step", type=int, default=8, help="grid step (px) of the stereo anchors (0: none, for --stereo-direct alone)")
+    ap.add_argument("--stereo-sig", type=float, default=0.05, help="max log-depth sigma of a stereo pixel to use")
+    ap.add_argument("--stereo-rescale", action="store_true",
+                    help="apply the stereo's per fisheye-pair scales (run_stereo.py --scales -> scales.json)")
+    ap.add_argument("--stereo-direct", action="store_true",
+                    help="output stereo depth where confident (sigma < --stereo-sig), the densified field elsewhere")
+    ap.add_argument("--stereo-fine", type=float, default=0, metavar="SIGMA",
+                    help="with --stereo-direct: first bend the field toward nearby stereo depth (normalized Gaussian "
+                         "convolution of the log residual, SIGMA px), so it meets the stereo pixels without a step")
     ap.add_argument("--frames", default=None, help="slice a:b:c")
     ap.add_argument("--reuse-sparse", action="store_true", help="load CLIP/sparse/T<tags>.npz instead of rebuilding")
     a = ap.parse_args()
@@ -290,6 +308,30 @@ def main():
         print(f"oak-dense: +{sum(len(x['z']) for x in add)} points")
         tags += f"_od{a.oak_dense}"
 
+    scales = (np.array(json.loads((root / "stereo" / a.stereo / "scales.json").read_text())["scales"])
+              if a.stereo and a.stereo_rescale else None)
+
+    def stereo_of(i):
+        Z, S, _ = load_stereo(root / "stereo" / a.stereo, i, scales)
+        return Z, S, [(Z[c] > 0) & (S[c] < a.stereo_sig) & valid[c] for c in range(V)]
+
+    if a.stereo:
+        add = []
+        st = a.stereo_step
+        for k, i in enumerate(frames if st else []):
+            Z, S, ok = stereo_of(i)
+            for c in range(V):
+                g = np.zeros_like(ok[c])
+                g[st // 2::st, st // 2::st] = True
+                vv, uu = np.nonzero(ok[c] & g)
+                add.append({"k": np.full(len(vv), k), "c": np.full(len(vv), c), "u": uu.astype(float), "v": vv.astype(float),
+                            "z": Z[c][vv, uu], "sig": np.maximum(S[c][vv, uu], 0.005), "src": np.full(len(vv), SRC["stereo"]),
+                            "n": np.ones(len(vv), int)})
+        sp = {key: np.concatenate([sp[key]] + [x[key] for x in add]) for key in sp} if add else sp
+        print(f"stereo: +{sum(len(x['z']) for x in add)} points")
+        tags += f"_st{a.stereo}{'r' if a.stereo_rescale else ''}{st}" + (f"s{a.stereo_sig:g}" if a.stereo_sig != 0.05 else "") + ("_sd" if a.stereo_direct else "")
+        tags += f"f{a.stereo_fine:g}" if a.stereo_direct and a.stereo_fine else ""
+
     for variant in a.densify:
         out = root / "out" / f"T_{variant}_{a.model}{tags}"
         out.mkdir(parents=True, exist_ok=True)
@@ -297,6 +339,12 @@ def main():
         for k, i in enumerate(frames):
             pred = np.load(root / "pred" / a.model / f"{i:06d}.npz")["views"].astype(np.float32)
             D, params, a0 = densify_fit(pred, [vl & (pred[c] > 0) for c, vl in enumerate(valid)], sp, k, variant, a0)
+            if a.stereo_direct:
+                Z, _, ok = stereo_of(i)
+                if a.stereo_fine:
+                    D = [D[c] * np.exp(fine_field(np.where(ok[c], np.log(np.maximum(Z[c], 1e-3) / np.maximum(D[c], 1e-3)), 0),
+                                                  ok[c].astype(np.float32), a.stereo_fine, 0.05)) for c in range(V)]
+                D = [np.where(ok[c], Z[c], D[c]) for c in range(V)]
             # chair pixels: the view's scale, so the cloud still shows the chair
             D = [np.where(valid[c], D[c], np.where(v.valid, pred[c] * np.exp(params[c, 0]), 0))
                  for c, (_, v) in enumerate(flat)]

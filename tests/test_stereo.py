@@ -71,9 +71,9 @@ def test_lr_check_and_merge():
     z1 = np.array([[2.0, 2.0, 0.0, 3.0]])
     z2 = np.array([[2.02, 3.0, 4.0, 0.0]])
     s = np.full((1, 4), 0.01)
-    z, sg, n = merge_estimates([z1, z2], [s, s * 2])
+    z, sg, n, idx = merge_estimates([z1, z2], [s, s * 2])
     np.testing.assert_allclose(z, [[2.0, 0.0, 4.0, 3.0]])
-    assert n.tolist() == [[2, 0, 1, 1]]
+    assert n.tolist() == [[2, 0, 1, 1]] and idx.tolist() == [[0, -1, 1, 0]]
 
 
 def test_fine_field_fills_near_data_and_fades():
@@ -83,3 +83,26 @@ def test_fine_field_fills_near_data_and_fades():
     f = fine_field(r, w, 6.0, 0.05)
     assert abs(f[30, 40] - 0.1 / 1.05) < 1e-3  # inside the data: the residual (slightly shrunk)
     assert 0 < f[30, 85] < f[30, 40] and abs(f[30, 150]) < 1e-6  # fades out away from it
+
+
+def test_pair_scales_pulls_short_baseline_to_long_ones():
+    from mcf.stereo import pair_scales
+    # pairs 0, 1 long (0.6 m), pair 2 short (0.13 m) reads 5% too deep: r(2, 0) = s_2 - s_0 = log(z_0 / z_2) = -0.05
+    rows = {(2, 0): np.full(1000, -0.05), (2, 1): np.full(1000, -0.05), (0, 1): np.zeros(1000)}
+    s = pair_scales(rows, np.array([0.6, 0.6, 0.13]))
+    assert abs(s[2] + 0.05) < 0.005 and abs(s[0]) < 0.003 and abs(s[1]) < 0.003
+
+
+def test_consistency_reads_scale_between_views():
+    from mcf.camera import Pinhole, se3
+    from mcf.stereo import consistency
+    K = np.array([[300.0, 0, 159.5], [0, 300, 99.5], [0, 0, 1]])
+    a = Pinhole("a", 320, 200, K, se3(np.eye(3), [0, 0, 0]))
+    b = Pinhole("b", 320, 200, K, se3(np.eye(3), [0.2, 0, 0]))
+    Z = np.full((2, 200, 320), 3.0, np.float32)  # fronto-parallel wall 3 m ahead of both
+    Z[1] *= 1.05  # view b's pair reads 5% deep
+    PR = np.zeros((2, 200, 320), np.uint8)
+    PR[1] = 1
+    rows = consistency(Z, PR, [a, b])
+    np.testing.assert_allclose(np.median(rows[(0, 1)]), np.log(1.05), atol=1e-3)  # s_0 - s_1
+    np.testing.assert_allclose(np.median(rows[(1, 0)]), -np.log(1.05), atol=1e-3)

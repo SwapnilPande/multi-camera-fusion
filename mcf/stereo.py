@@ -14,6 +14,9 @@ import cv2
 import numpy as np
 
 
+PAIRS = [(i, j) for i in range(6) for j in range(i + 1, 6)]  # fisheye index pairs (FISHEYES order)
+
+
 @dataclass
 class RectPair:
     R: np.ndarray  # 3x3 base_from_rect (both cameras)
@@ -53,9 +56,10 @@ def rect_rotation(view_R, baseline, min_sep_deg=30.0):
     return np.stack([x, np.cross(z, x), z], 1), a_left
 
 
-def rect_pair(fe_a, fe_b, view, f, max_tan=1.7, max_px=900_000):
+def rect_pair(fe_a, fe_b, view, f, max_tan=1.7, max_px=900_000, pad=0.0):
     """Rectified pair covering `view` (a View of fisheye A, posed: base_from_optical in base) at focal f (reduced
-    when the image would exceed max_px). Returns RectPair or None (view along the baseline)."""
+    when the image would exceed max_px), widened by `pad` px on the side B's matches of near points move to (so they
+    stay inside B's image). Returns RectPair or None (view along the baseline)."""
     b = fe_b.base_from_optical[:3, 3] - fe_a.base_from_optical[:3, 3]
     R, a_left = rect_rotation(view.base_from_optical[:3, :3], b)
     if R is None:
@@ -64,11 +68,11 @@ def rect_pair(fe_a, fe_b, view, f, max_tan=1.7, max_px=900_000):
     q = view.rays(np.stack([uu * 8, vv * 8], 1)) @ (R.T @ view.base_from_optical[:3, :3]).T
     q = q[q[:, 2] > 0.2]
     x, y = np.clip(q[:, 0] / q[:, 2], -max_tan, max_tan), np.clip(q[:, 1] / q[:, 2], -max_tan, max_tan)
-    ext = (x.max() - x.min()) * (y.max() - y.min())
+    ext = (x.max() - x.min() + pad / f) * (y.max() - y.min())
     f = min(f, np.sqrt(max_px / ext))
-    w, h = int(np.ceil(f * (x.max() - x.min()))) + 1, int(np.ceil(f * (y.max() - y.min()))) + 1
+    w, h = int(np.ceil(f * (x.max() - x.min()) + pad)) + 1, int(np.ceil(f * (y.max() - y.min()))) + 1
     w, h = w + (-w) % 8, h + (-h) % 8
-    cx, cy = -f * x.min(), -f * y.min()
+    cx, cy = -f * x.min() + (pad if a_left else 0), -f * y.min()  # A left: B sees near points further left
     return RectPair(R, f, cx, cy, w, h, float(np.linalg.norm(b)), a_left,
                     fisheye_maps(fe_a, R, f, cx, cy, w, h), fisheye_maps(fe_b, R, f, cx, cy, w, h))
 
@@ -124,7 +128,8 @@ def view_depth(rp, view, d_a, ok_a, sig_disp=0.5, min_disp=1.0):
 
 def merge_estimates(zs, sigs, agree=0.05):
     """Per pixel over several estimates (0 = none): the lowest-sigma one; dropped where another estimate
-    disagrees by more than `agree` (log) beyond both sigmas. Returns z, sig, number of agreeing estimates."""
+    disagrees by more than `agree` (log) beyond both sigmas. Returns z, sig, number of agreeing estimates, index of
+    the estimate kept (-1 = none)."""
     Z, S = np.stack(zs), np.stack(sigs)
     has = Z > 0
     Sm = np.where(has, S, np.inf)
@@ -137,7 +142,7 @@ def merge_estimates(zs, sigs, agree=0.05):
     clash = (has & (diff > tol)).any(0)
     n = (has & (diff <= tol)).sum(0)
     keep = (zb > 0) & ~clash
-    return np.where(keep, zb, 0), np.where(keep, sb, 0), np.where(keep, n, 0).astype(np.uint8)
+    return np.where(keep, zb, 0), np.where(keep, sb, 0), np.where(keep, n, 0).astype(np.uint8), np.where(keep, best, -1)
 
 
 def fine_field(r, w, sigma, prior):
@@ -161,3 +166,54 @@ def sgbm_matcher(max_disp=256, block=5):
         d[d <= 0] = 0
         return d
     return match
+
+
+def consistency(Z, PR, cams, stride=4, max_r=0.1):
+    """Cross-view agreement of stereo depth from different fisheye pairs in one frame. Z, PR (V,H,W): z-depth and pair
+    id (255 = none); cams: posed views (base_from_optical, K). Each stereo pixel (every stride px) of view c is carried
+    into every other view; where that view has stereo from another pair, r = log(z there / z carried) estimates
+    s_p - s_q (log-scales to apply to pair p and pair q). Returns {(p, q): r array}, |r| > max_r dropped (occlusions)."""
+    out = {}
+    for c, cam in enumerate(cams):
+        vv, uu = np.nonzero(Z[c][::stride, ::stride] > 0)
+        vv, uu = vv * stride, uu * stride
+        if not len(vv):
+            continue
+        P = cam.rays(np.stack([uu, vv], 1)) * Z[c][vv, uu][:, None]
+        P = P @ cam.base_from_optical[:3, :3].T + cam.base_from_optical[:3, 3]
+        p_id = PR[c][vv, uu]
+        for c2, cam2 in enumerate(cams):
+            if c2 == c:
+                continue
+            q = (P - cam2.base_from_optical[:3, 3]) @ cam2.base_from_optical[:3, :3]
+            uv, ins = cam2.project(q)
+            u2, v2 = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+            ins &= (u2 >= 0) & (u2 < Z.shape[2]) & (v2 >= 0) & (v2 < Z.shape[1])
+            idx = np.nonzero(ins)[0]
+            zq, q_id = Z[c2][v2[idx], u2[idx]], PR[c2][v2[idx], u2[idx]]
+            ok = (zq > 0) & (q_id != p_id[idx])
+            r = np.log(np.maximum(zq[ok], 1e-6) / q[idx[ok], 2])
+            keep = np.abs(r) < max_r
+            pq = p_id[idx[ok]][keep].astype(int) * 256 + q_id[ok][keep].astype(int)
+            for key in np.unique(pq):
+                out.setdefault((key // 256, key % 256), []).append(r[keep][pq == key])
+    return {k: np.concatenate(v) for k, v in out.items()}
+
+
+def pair_scales(rows, baselines, sig_t=0.005, sig_r=0.005, min_n=200):
+    """Per fisheye-pair log-scales s (z_corrected = z * exp(s)) from cross-pair agreement rows {(p, q): r array}
+    (r ~ s_p - s_q, median used) and a prior s_p ~ 0 with sigma sig_t * sqrt(2) / baseline (a mount translation error
+    of sig_t per camera changes a pair's baseline length, hence its depth scale, by about that much: short baselines
+    are loose, long ones anchor the gauge). baselines (P,) m, nan for unused pairs. Returns s (P,)."""
+    P = len(baselines)
+    used = np.isfinite(baselines)
+    H = np.diag(np.where(used, (baselines / (sig_t * np.sqrt(2))) ** 2, 1.0))
+    g = np.zeros(P)
+    for (p, q), r in rows.items():
+        if len(r) < min_n or not (used[p] and used[q]):
+            continue
+        a = np.zeros(P)
+        a[p], a[q] = 1, -1
+        H += np.outer(a, a) / sig_r ** 2
+        g += a * np.median(r) / sig_r ** 2
+    return np.linalg.solve(H, g)

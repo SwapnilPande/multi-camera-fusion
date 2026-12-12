@@ -3,7 +3,8 @@
 
   python scripts/run_stereo.py CLIP [--perturbed] [--mounts-from METHOD] [--matcher sgbm|fs] [--partners 2]
                                [--frames a:b:c] [--name NAME]
-  python scripts/run_stereo.py CLIP --eval NAME [--compare METHOD]     (sim: accuracy vs GT where stereo has depth)
+  python scripts/run_stereo.py CLIP --scales NAME                       (per fisheye-pair depth scale -> scales.json)
+  python scripts/run_stereo.py CLIP --eval NAME [--rescale] [--compare METHOD]   (sim: accuracy vs GT where stereo has depth)
 
 Each rig view is paired with up to --partners other fisheyes that see most of it (geometry only: rays at 3 m inside
 the partner's 85 deg cone, off the baseline, off the partner's chair mask). Per pair: rectify both fisheyes straight
@@ -11,8 +12,13 @@ into a common pinhole frame, match both ways, keep left-right consistent pixels,
 the partners (lowest sigma, drop where they disagree).
 Mounts: --mounts-from takes another method's frame-0 view_T as mount corrections (as run_t.py does).
 Output: CLIP/stereo/<NAME>/<i>.npz  z (V,H,W) float16 view z-depth (0 = none), sig (V,H,W) float16 log-depth sigma
-(sig_disp / disparity), n (V,H,W) uint8 agreeing estimates; meta.json (pairs, settings).
+(sig_disp / disparity), n (V,H,W) uint8 agreeing estimates, pair (V,H,W) uint8 fisheye pair the pixel came from
+(index into PAIRS = sorted fisheye index pairs i < j, 255 = none); meta.json (pairs, settings).
 Default NAME: <matcher>[_pert][_m<METHOD>].
+--scales: a pair's depth scale goes with its baseline length, which the mount calibration gets wrong by a few % on
+the short (11-14 cm) pairs. Stereo pixels of different pairs that land on the same surface in other views
+(mcf.stereo.consistency) give the scale differences; pair_scales solves them with a prior that trusts long baselines.
+Consumers apply z * exp(s[pair]) (run_t.py --stereo-rescale, --eval --rescale).
 Matchers: sgbm (OpenCV, CPU); fs = FoundationStereo (GPU; --fs-code repo dir, --fs-ckpt model .pth).
 """
 
@@ -29,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcf.dataset import FISHEYES, Clip  # noqa: E402
-from mcf.stereo import lr_check, match_both, merge_estimates, rect_images, rect_pair, sgbm_matcher, view_depth  # noqa: E402
+from mcf.stereo import PAIRS, consistency, lr_check, pair_scales, match_both, merge_estimates, rect_images, rect_pair, sgbm_matcher, view_depth  # noqa: E402
 from mcf.views import clip_views, posed  # noqa: E402
 
 
@@ -126,7 +132,52 @@ def fs_matcher(code, ckpt, iters=32):
     return match
 
 
-def evaluate(root, name, compare=None, every=1):
+def load_stereo(src, i, scales=None):
+    """z, sig, pair of a stereo frame; z rescaled per pair when scales (from scales.json) are given."""
+    r = np.load(Path(src) / f"{i:06d}.npz")
+    z, sig, pr = r["z"].astype(np.float32), r["sig"].astype(np.float32), r["pair"]
+    if scales is not None:
+        z = z * np.exp(np.r_[scales, np.zeros(256 - len(scales))][pr])
+    return z, sig, pr
+
+
+def solve_scales(root, name, every=5, iters=3):
+    src = root / "stereo" / name
+    args = json.loads((src / "meta.json").read_text())["args"]
+    clip = Clip(root, "frames_wobble.jsonl" if args["perturbed"] else "frames.jsonl")
+    views = clip_views(clip)
+    fes = [n for n in FISHEYES if n in views]
+    flat = [(n, v) for n in fes for v in views[n]]
+    frames = [int(p.stem) for p in sorted(src.glob("[0-9]*.npz"))][::every]
+    T = mounts(clip, clip[frames[0]], fes, flat, args["mounts_from"], root)
+    B = np.array([np.linalg.norm(T[FISHEYES[i]][:3, 3] - T[FISHEYES[j]][:3, 3]) for i, j in PAIRS])
+    data = [(load_stereo(src, i), [posed(v, mounts(clip, clip[i], fes, flat, args["mounts_from"], root)[n]) for n, v in flat])
+            for i in frames]
+    used = np.zeros(len(PAIRS), bool)
+    for (z, _, pr), _ in data:
+        used[np.unique(pr[pr < 255])] = True
+    Bu = np.where(used, B, np.nan)
+    s = np.zeros(len(PAIRS))
+    for it in range(iters):  # carried depths are only ~scaled with the source pair: re-linearize
+        rows = {}
+        for (z, _, pr), cams in data:
+            zs = z * np.exp(np.r_[s, np.zeros(256 - len(s))][pr])
+            for k, r in consistency(zs, pr, cams).items():
+                rows.setdefault(k, []).append(r)
+        rows = {k: np.concatenate(v) for k, v in rows.items()}
+        ds = pair_scales({k: r + s[k[0]] - s[k[1]] for k, r in rows.items()}, Bu) - s
+        s = s + ds
+        print(f"iter {it}: max |step| {np.abs(ds).max():.4f}")
+    names = [f"{FISHEYES[i][8:]}-{FISHEYES[j][8:]}" for i, j in PAIRS]
+    res = {"every": every, "pairs": names, "baseline_m": [round(float(b), 4) for b in B], "used": used.tolist(),
+           "scales": s.tolist(), "rows": {f"{names[p]}|{names[q]}": [int(len(r)), float(np.median(r))] for (p, q), r in rows.items()}}
+    (src / "scales.json").write_text(json.dumps(res, indent=1))
+    for n_, b, u, x in zip(names, B, used, s):
+        if u:
+            print(f"  {n_:24s} B {b:.3f} m  scale {np.exp(x) - 1:+.2%}")
+
+
+def evaluate(root, name, compare=None, every=1, rescale=False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from evaluate import view_gt
     clip = Clip(root)
@@ -137,12 +188,12 @@ def evaluate(root, name, compare=None, every=1):
     src = root / "stereo" / name
     frames = [int(p.stem) for p in sorted(src.glob("[0-9]*.npz"))]
     frames = [i for i in frames if clip[i].gt(FISHEYES[0]) is not None][::every]
+    scales = np.array(json.loads((src / "scales.json").read_text())["scales"]) if rescale else None
     E, S, G, Bc, rng_, cam_ = [], [], [], [], [], []
     tot = 0
     for i in frames:
         f = clip[i]
-        r = np.load(src / f"{i:06d}.npz")
-        Z, SG = r["z"].astype(np.float32), r["sig"].astype(np.float32)
+        Z, SG, _ = load_stereo(src, i, scales)
         Db = np.load(root / "out" / compare / f"{i:06d}.npz")["views"].astype(np.float32) if compare else None
         for c, (n, v) in enumerate(flat):
             g = view_gt(v, f.gt(n))
@@ -180,7 +231,7 @@ def evaluate(root, name, compare=None, every=1):
         res["by_range"][f"{lo}-{hi}m"] = {"n": int(m.sum()), "abs_rel": float(np.mean(rel)) if m.any() else None,
                                           "median": float(np.median(rel)) if m.any() else None}
         print(f"    {lo}-{hi} m: n {m.sum():9d}  abs_rel {np.mean(rel):.4f}  med {np.median(rel):.4f}")
-    (src / "eval.json").write_text(json.dumps(res, indent=1))
+    (src / ("eval_rescaled.json" if rescale else "eval.json")).write_text(json.dumps(res, indent=1))
 
 
 def main():
@@ -197,6 +248,8 @@ def main():
     ap.add_argument("--f-scale", type=float, default=1.5, help="rectified focal vs the view's (capped by --max-disp)")
     ap.add_argument("--max-disp", type=float, default=256)
     ap.add_argument("--z-min", type=float, default=0.6, help="nearest depth the disparity range must hold (m)")
+    ap.add_argument("--pad", type=float, default=1.0,
+                    help="widen each rectified pair by this fraction of its max disparity (near points stay in B's image)")
     ap.add_argument("--sig-disp", type=float, default=0.5, help="disparity noise (px) -> log-depth sigma")
     ap.add_argument("--lr-tol", type=float, default=1.0)
     ap.add_argument("--frames", default=None, help="slice a:b:c")
@@ -204,10 +257,14 @@ def main():
     ap.add_argument("--save-rect", type=int, default=-1, help="write rectified pairs + disparity of this frame (debug)")
     ap.add_argument("--eval", default=None, metavar="NAME", help="score CLIP/stereo/NAME vs GT and exit")
     ap.add_argument("--compare", default=None, help="with --eval: a method under CLIP/out scored on the same pixels")
+    ap.add_argument("--rescale", action="store_true", help="with --eval: apply the per-pair scales (scales.json)")
+    ap.add_argument("--scales", default=None, metavar="NAME", help="solve per-pair scales of CLIP/stereo/NAME and exit")
     a = ap.parse_args()
     root = Path(a.clip)
+    if a.scales:
+        return solve_scales(root, a.scales)
     if a.eval:
-        return evaluate(root, a.eval, a.compare)
+        return evaluate(root, a.eval, a.compare, rescale=a.rescale)
     clip = Clip(root, "frames_wobble.jsonl" if a.perturbed else "frames.jsonl")
     views = clip_views(clip)
     fes = [n for n in FISHEYES if n in views]
@@ -239,7 +296,7 @@ def main():
                     if S[c, j] >= a.min_score:
                         B = np.linalg.norm(T[FISHEYES[j]][:3, 3] - T[flat[c][0]][:3, 3])
                         f = min(a.f_scale * pv[c].K[0, 0], a.max_disp * a.z_min / B)
-                        rp = rect_pair(cams[flat[c][0]], cams[FISHEYES[j]], pv[c], f)
+                        rp = rect_pair(cams[flat[c][0]], cams[FISHEYES[j]], pv[c], f, pad=a.pad * f * B / a.z_min)
                         if rp is not None:
                             pairs.append((c, FISHEYES[j], rp, float(S[c, j])))
             cache = {key: (pv, pairs)}
@@ -249,7 +306,7 @@ def main():
             print(f"{len(pairs)} rectified pairs for {len(flat)} views")
         pv, pairs = cache[key]
         imgs = {n: rec.image(n) for n in fes}
-        est = {c: ([], []) for c in range(len(flat))}
+        est = {c: ([], [], []) for c in range(len(flat))}
         for c, m, rp, _ in pairs:
             left, right, vl, vr = rect_images(rp, imgs[flat[c][0]], imgs[m])
             dl, dr = match_both(matcher, left, right)
@@ -261,6 +318,7 @@ def main():
             z, s = view_depth(rp, pv[c], d_a, ok, a.sig_disp)
             est[c][0].append(z)
             est[c][1].append(s)
+            est[c][2].append(PAIRS.index(tuple(sorted((FISHEYES.index(flat[c][0]), FISHEYES.index(m))))))
             if i == a.save_rect:
                 dbg = out / "debug"
                 dbg.mkdir(exist_ok=True)
@@ -268,18 +326,21 @@ def main():
                 sc = 255.0 / max(float(d_a.max()), 1.0)
                 vis = cv2.applyColorMap(np.clip(np.hstack([d_a * ok, d_a]) * sc, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
                 cv2.imwrite(str(dbg / f"{tag}.jpg"), np.vstack([np.hstack([left, right]), vis]))
-        Z, SG, N = [], [], []
+        Z, SG, N, PR = [], [], [], []
         for c, (n, v) in enumerate(flat):
             if est[c][0]:
-                z, s, k = merge_estimates(*est[c])
+                z, s, k, b = merge_estimates(est[c][0], est[c][1])
+                pr = np.where(b >= 0, np.array(est[c][2] + [255])[b], 255)
             else:
                 z = s = np.zeros(v.valid.shape, np.float32)
                 k = np.zeros(v.valid.shape, np.uint8)
+                pr = np.full(v.valid.shape, 255)
             Z.append(z)
             SG.append(s)
             N.append(k)
+            PR.append(pr.astype(np.uint8))
         np.savez_compressed(out / f"{i:06d}.npz", z=np.stack(Z).astype(np.float16), sig=np.stack(SG).astype(np.float16),
-                            n=np.stack(N))
+                            n=np.stack(N), pair=np.stack(PR))
         cov = np.mean([(z > 0).sum() / max(v.valid.sum(), 1) for z, (_, v) in zip(Z, flat)])
         print(f"{name} frame {i}: coverage {cov:.2f}  ({time.time() - t0:.0f} s"
               + (f", GPU peak {matcher.peak_gb:.1f} GB)" if hasattr(matcher, "peak_gb") else ")"), flush=True)

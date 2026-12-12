@@ -22,7 +22,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-SRC = {"cross": 0, "oak": 1, "temporal": 2}
+SRC = {"cross": 0, "oak": 1, "temporal": 2, "stereo": 3}  # stereo: dense two-view stereo (scripts/run_stereo.py)
 
 
 @dataclass
