@@ -1,0 +1,205 @@
+"""Uniform depth prediction CLI; run with the model's env python (envs/<x>/bin/python).
+
+  predict_depth.py --model M --views in.npz --out out.npz [--single] [--fisheye]
+
+in.npz:  images (N,H,W,3) uint8 BGR, K (N,3,3) pinhole intrinsics;
+         optional world_from_cam or cam_from_world (N,4,4), sensor_depth (N,H,W) float32 m (0 = missing).
+         --fisheye (unik3d only): images are full fisheye frames, fisheye (N,8) = fx,fy,cx,cy,k1..k4 (KB).
+out.npz: depth (N,H,W) float32 metric z-depth m ("range" = ray distance in --fisheye mode),
+         conf (N,H,W) float32 (higher = more confident), time (N,) s per image, vram_gb peak.
+Multi-view models (da3-nested, mapanything) see all views jointly unless --single.
+"""
+import argparse
+import math
+import time
+
+import cv2
+import numpy as np
+import torch
+
+DEV = "cuda"
+
+
+def resize(a, W, H):
+    return cv2.resize(a.astype(np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
+
+
+# ---------------------------------------------------------------- DA3
+def load_da3(name):
+    from depth_anything_3.api import DepthAnything3
+    repo = {"da3-metric": "depth-anything/DA3METRIC-LARGE",
+            "da3-nested": "depth-anything/DA3NESTED-GIANT-LARGE-1.1"}[name]
+    return DepthAnything3.from_pretrained(repo).to(DEV).eval()
+
+
+def da3_metric(model, rgb, K):
+    p = model.inference([rgb])
+    h, w = p.depth.shape[1:]
+    H, W = rgb.shape[:2]
+    f = (K[0, 0] * w / W + K[1, 1] * h / H) / 2  # focal at processing resolution
+    conf = p.conf[0] if p.conf is not None else np.ones((h, w))
+    return resize(p.depth[0] * f / 300.0, W, H), resize(conf, W, H)  # README: metric = focal * out / 300
+
+
+def da3_nested(model, rgbs, K, cam_from_world):
+    H, W = rgbs[0].shape[:2]
+    if cam_from_world is not None and len(rgbs) > 1:
+        # multi-view with poses: conditioned on K + poses, depth rescaled to the (metric) input pose scale
+        p = model.inference(rgbs, extrinsics=cam_from_world, intrinsics=K)
+    else:
+        # single view: condition on K with an identity pose, and use the known K (not the predicted one)
+        # for the metric branch's focal scaling
+        assert len(rgbs) == 1
+        imgs_cpu, ex, ixt = model._preprocess_inputs(rgbs, np.eye(4)[None], K, 504, "upper_bound_resize")
+        imgs, ex_t, in_t = model._prepare_model_inputs(imgs_cpu, ex, ixt)
+        net = model.model
+
+        def metric_scaling(out, met):
+            out.intrinsics = in_t
+            return type(net)._apply_metric_scaling(net, out, met)
+        net._apply_metric_scaling = metric_scaling
+        p = model._convert_to_prediction(model.forward(imgs, model._normalize_extrinsics(ex_t), in_t))
+    return [(resize(d, W, H), resize(c, W, H)) for d, c in zip(p.depth, p.conf)]
+
+
+# ---------------------------------------------------------------- UniK3D
+def load_unik3d():
+    from unik3d.models import UniK3D
+    m = UniK3D.from_pretrained("lpiccinelli/unik3d-vitl").to(DEV).eval()
+    m.resolution_level = 9  # highest-resolution setting
+    m.interpolation_mode = "bilinear"
+    return m
+
+
+def unik3d(model, rgb, K=None, rays=None):
+    from unik3d.utils.camera import Pinhole
+    cam = None if K is None else Pinhole(K=torch.tensor(K, dtype=torch.float32)[None])
+    if rays is not None:
+        rays = torch.from_numpy(rays).float()
+    out = model.infer(torch.from_numpy(rgb).permute(2, 0, 1), camera=cam, rays=rays)
+    conf = torch.exp(-out["confidence"][0, 0])  # unik3d predicts |log-depth error|; map to (0,1]
+    key = "depth" if rays is None else "distance"
+    return out[key][0, 0].cpu().numpy(), conf.cpu().numpy()
+
+
+def kb_rays(fe, W, H):
+    """(3,H,W) unit rays of a Kannala-Brandt camera, valid beyond 90 deg (UniK3D's Fisheye624.unproject
+    returns (tan(th) * dir, 1), which flips rays with th > 90 deg into the front hemisphere)."""
+    from mcf.camera import Fisheye
+    cam = Fisheye("", W, H, *fe[:4], np.asarray(fe[4:8]), np.eye(4))
+    u, v = np.meshgrid(np.arange(W), np.arange(H))
+    return cam.unproject(np.stack([u.ravel(), v.ravel()], 1)).T.reshape(3, H, W)
+
+
+# ---------------------------------------------------------------- MoGe
+def load_moge():
+    from moge.model.v3 import MoGeModel
+    return MoGeModel.from_pretrained("microsoft/moge-3-vitl").to(DEV).eval()
+
+
+def moge(model, rgb, K):
+    # MoGe assumes a centred principal point: pad the image so (cx, cy) lands at the centre, pass fov_x
+    H, W = rgb.shape[:2]
+    dx = round((W - 1) - 2 * K[0, 2])
+    dy = round((H - 1) - 2 * K[1, 2])
+    l, r, t, b = max(dx, 0), max(-dx, 0), max(dy, 0), max(-dy, 0)
+    img = cv2.copyMakeBorder(rgb, t, b, l, r, cv2.BORDER_CONSTANT, value=0)
+    fov_x = math.degrees(2 * math.atan(img.shape[1] / (2 * K[0, 0])))
+    x = torch.from_numpy(img).permute(2, 0, 1).float().div(255).to(DEV)
+    out = model.infer(x, fov_x=fov_x, apply_mask=False)
+    d, m = out["depth"].cpu().numpy(), out["mask"].float().cpu().numpy()
+    return d[t:t + H, l:l + W], m[t:t + H, l:l + W]
+
+
+# ---------------------------------------------------------------- MapAnything
+def load_mapanything():
+    from mapanything.models import MapAnything
+    return MapAnything.from_pretrained("facebook/map-anything").to(DEV).eval()
+
+
+def mapanything(model, rgbs, K, world_from_cam, sensor):
+    from uniception.models.encoders.image_normalizations import IMAGE_NORMALIZATION_DICT
+    norm = IMAGE_NORMALIZATION_DICT["dinov2"]
+    H, W = rgbs[0].shape[:2]
+    # resize (no crop) to long side 518, short side a multiple of 14
+    w, h = (518, round(518 * H / W / 14) * 14) if W >= H else (round(518 * W / H / 14) * 14, 518)
+    S = np.diag([w / W, h / H, 1.0])
+    views = []
+    for i, rgb in enumerate(rgbs):
+        x = torch.from_numpy(cv2.resize(rgb, (w, h), interpolation=cv2.INTER_AREA)).permute(2, 0, 1).float() / 255
+        x = (x - torch.tensor(norm.mean)[:, None, None]) / torch.tensor(norm.std)[:, None, None]
+        Ki = S @ K[i]
+        Ki[:2, 2] = (K[i][:2, 2] + 0.5) * [w / W, h / H] - 0.5
+        v = {"img": x[None], "data_norm_type": ["dinov2"], "intrinsics": torch.tensor(Ki, dtype=torch.float32)[None]}
+        if world_from_cam is not None:
+            v["camera_poses"] = torch.tensor(world_from_cam[i], dtype=torch.float32)[None]
+        if sensor is not None:
+            v["depth_z"] = torch.from_numpy(cv2.resize(sensor[i], (w, h), interpolation=cv2.INTER_NEAREST))[None]
+        if world_from_cam is not None or sensor is not None:
+            v["is_metric_scale"] = torch.tensor([True])
+        views.append(v)
+    preds = model.infer(views, memory_efficient_inference=True, apply_mask=False, mask_edges=False)
+    return [(resize(p["depth_z"][0, ..., 0].cpu().numpy(), W, H), resize(p["conf"][0].cpu().numpy(), W, H))
+            for p in preds]
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, choices=["da3-metric", "da3-nested", "unik3d", "moge", "mapanything"])
+    ap.add_argument("--views", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--single", action="store_true", help="run each view on its own (multi-view models)")
+    ap.add_argument("--fisheye", action="store_true", help="unik3d only: full KB fisheye frames -> range")
+    a = ap.parse_args()
+    z = np.load(a.views)
+    rgbs = [cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for im in z["images"]]
+    N, H, W = len(rgbs), *rgbs[0].shape[:2]
+    if a.fisheye:
+        assert a.model == "unik3d", "--fisheye is only supported by unik3d"
+    K = None if a.fisheye else z["K"].astype(np.float64)
+    wfc = z["world_from_cam"] if "world_from_cam" in z else None
+    if wfc is None and "cam_from_world" in z:
+        wfc = np.linalg.inv(z["cam_from_world"])
+    sensor = z["sensor_depth"].astype(np.float32) if "sensor_depth" in z else None
+
+    model = {"da3-metric": lambda: load_da3(a.model), "da3-nested": lambda: load_da3(a.model),
+             "unik3d": load_unik3d, "moge": load_moge, "mapanything": load_mapanything}[a.model]()
+    torch.cuda.reset_peak_memory_stats()
+
+    def run(idx):  # list of view indices -> list of (depth, conf)
+        s = lambda x: None if x is None else x[idx]
+        if a.model == "da3-metric":
+            return [da3_metric(model, rgbs[idx[0]], K[idx[0]])]
+        if a.model == "da3-nested":
+            return da3_nested(model, [rgbs[i] for i in idx], K[idx], None if wfc is None else np.linalg.inv(wfc[idx]))
+        if a.model == "unik3d":
+            i = idx[0]
+            return [unik3d(model, rgbs[i], rays=kb_rays(z["fisheye"][i], W, H)) if a.fisheye
+                    else unik3d(model, rgbs[i], K=K[i])]
+        if a.model == "moge":
+            return [moge(model, rgbs[idx[0]], K[idx[0]])]
+        return mapanything(model, [rgbs[i] for i in idx], K[idx], s(wfc), s(sensor))
+
+    joint = a.model in ("da3-nested", "mapanything") and not a.single and N > 1
+    if a.model == "da3-nested" and wfc is None:
+        joint = False  # without poses da3-nested runs per view (known-K metric scaling)
+    groups = [list(range(N))] if joint else [[i] for i in range(N)]
+    depth, conf, times = np.zeros((N, H, W), np.float32), np.ones((N, H, W), np.float32), np.zeros(N)
+    with torch.inference_mode():
+        for g in groups:
+            torch.cuda.synchronize()
+            t0 = time.time()
+            res = run(np.array(g))
+            torch.cuda.synchronize()
+            times[g] = (time.time() - t0) / len(g)
+            for i, (d, c) in zip(g, res):
+                depth[i] = np.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0)
+                conf[i] = np.nan_to_num(c)
+    vram = torch.cuda.max_memory_allocated() / 2**30
+    np.savez(a.out, **{"range" if a.fisheye else "depth": depth}, conf=conf, time=times, vram_gb=vram)
+    print(f"{a.model}: {N} views, {np.median(times):.3f} s/img (median), peak VRAM {vram:.1f} GB")
+
+
+if __name__ == "__main__":
+    main()
