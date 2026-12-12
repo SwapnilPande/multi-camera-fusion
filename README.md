@@ -69,7 +69,13 @@ but carve thin near obstacles (chair legs) unless guarded — not the default. E
   OAK held out): T 0.169 abs_rel vs the held-out OAK (sim T+C 0.161), seam 0.071 (sim 0.025); + fusion 0.135, d1
   0.77 -> 0.87, seam 0.001. Chair mask from pixels that never change across the whole 85 s drive (no segmentation on
   real data). The C calib gate rejected (wanted 3.0 deg / 17 cm; odom scale 0.90), so recorded mounts were used.
-- [ ] **Real fisheye calibration** is now the bottleneck: per-fisheye floor height at 0.8-2.5 m spans +1.6 to -8 cm
+- [x] **Fisheye self-calibration** (`scripts/calib_fisheye.py`): per fisheye focal, principal point, k1-k2 and mount
+  rotation from same-frame + cross-frame (odometry) epipolar rows, anchored to wrist-OAK depth points. Sim control (true
+  calibration): rays move <= 0.2 deg. Real slamsplat2: same-frame epipolar 1.17 -> 0.15 deg; vs the never-used scene
+  OAK, front_left 7.3 -> 1.4 deg, front_right 2.0 -> 1.4, side_left 3.3 -> 0.8. The recorded front_left mount is ~6 deg
+  off; focal lengths are 0-2% off the generic camera_info. Pair rows alone are degenerate (rotation vs principal point:
+  6-26 deg ray swings on real, 0.6-2.5 deg on sim) - the cross-frame and OAK rows are what pin it.
+- [ ] **Real fisheye calibration** was the bottleneck (before self-calibration): per-fisheye floor height at 0.8-2.5 m spans +1.6 to -8 cm
   (front_right lowest), FoundationStereo keeps 15% of pixels vs 53% in sim (rectification off), and all six
   fisheyes publish the same generic camera_info (no per-camera intrinsics anywhere). Next: floor-plane rows in C,
   per-camera intrinsics (focal + k1) in the calib, check odom scale; then re-run stereo.
