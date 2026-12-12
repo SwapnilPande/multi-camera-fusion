@@ -46,15 +46,18 @@ from mcf.dataset import FISHEYES, OAKS, Clip, ClipWriter  # noqa: E402
 REMOTE = "/mnt/data/ramms-sim/Scripts/editor_remote_exec.py"
 UE_SCRIPT = Path(__file__).resolve().parent / "sim_ue.py"
 LEVELS = {
-    "indoor": dict(map="/Game/Maps/Gen/Map_Gen_Indoor", preset="PRE_Indoor_Home", seed=5, exposure=4.0, speed=0.8),
-    "kitchen": dict(map="/Game/Maps/Gen/Map_Gen_Indoor", preset="PRE_Indoor_Kitchen", seed=1, exposure=4.0, speed=0.7),
-    "store": dict(map="/Game/Maps/Gen/Map_Gen_Store", preset=None, seed=None, exposure=4.0, speed=0.8),
-    "office": dict(map="/Game/Maps/Gen/Map_Gen_Office", preset=None, seed=None, exposure=4.0, speed=0.8),
+    "indoor": dict(map="/Game/Maps/Gen/Map_Gen_Indoor", preset="PRE_Indoor_Home", seed=5, exposure=0.0, speed=0.8),
+    "kitchen": dict(map="/Game/Maps/Gen/Map_Gen_Indoor", preset="PRE_Indoor_Kitchen", seed=1, exposure=0.0, speed=0.7),
+    "store": dict(map="/Game/Maps/Gen/Map_Gen_Store", preset=None, seed=None, exposure=0.0, speed=0.8),
+    "office": dict(map="/Game/Maps/Gen/Map_Gen_Office", preset=None, seed=None, exposure=0.0, speed=0.8),
     # Fab restaurant (no WorldGen): a U through the dining room's aisles (left aisle, the 1 m aisle at the back,
     # the aisle by the right booths), UE cm; laid out on a 10 cm grid of floor traces, chair footprint clear
-    "restaurant": dict(map="/Game/Fab/RestaurantScene/Maps/Showcase", preset=None, seed=None, exposure=6.0, speed=0.65,
+    "restaurant": dict(map="/Game/Fab/RestaurantScene/Maps/Showcase", preset=None, seed=None, exposure=-0.5, speed=0.65,
                        route=[(250, -205), (-180, -205), (-180, 318), (250, 318)]),
-    "downtown": dict(map="/Game/Maps/Gen/Map_Gen_Downtown", preset=None, seed=None, exposure=3.0, speed=1.2),
+    # the same restaurant's other half (by the windows and the bar), disjoint from "restaurant"'s route
+    "restaurant2": dict(map="/Game/Fab/RestaurantScene/Maps/Showcase", preset=None, seed=None, exposure=-0.5, speed=0.65,
+                        route=[(450, -60), (630, 40), (680, 280)]),
+    "downtown": dict(map="/Game/Maps/Gen/Map_Gen_Downtown", preset=None, seed=None, exposure=0.0, speed=1.2),
 }
 CLIPS = Path.home() / "mcf_scratch" / "clips"  # clips live here; /mnt/data/mcf/clips/<name> is a symlink
 LINKS = Path("/mnt/data/mcf/clips")
@@ -155,7 +158,11 @@ def ue(func, timeout=300, **kw):
             f"open({str(ret)!r}, 'w').write(json.dumps(r))\n")
     src = Path(f"/tmp/mcf_ue_{func}_call.py")
     src.write_text(code)
-    p = subprocess.run(["python3", REMOTE, "--file", str(src)], capture_output=True, text=True, timeout=timeout)
+    for attempt in range(6):  # the editor misses discovery / the command connection while busy (shader compiles)
+        p = subprocess.run(["python3", REMOTE, "--file", str(src)], capture_output=True, text=True, timeout=timeout)
+        if ret.exists() or not any(e in p.stdout + p.stderr for e in ("no Ramms editor responded", "did not open")):
+            break
+        time.sleep(20)
     if not ret.exists():
         raise RuntimeError(f"editor call {func} failed:\n{p.stdout[-3000:]}\n{p.stderr[-2000:]}")
     return json.loads(ret.read_text())
@@ -233,6 +240,26 @@ def read_exr(path):
         ch = f.channels()
         px = ch["RGBA"].pixels if "RGBA" in ch else ch["R"].pixels
     return np.ascontiguousarray(px[..., 0] if px.ndim == 3 else px, np.float32)
+
+
+def read_rgb_exr(path):
+    """Linear colour EXR -> (H, W, 3) float32, BGR."""
+    with OpenEXR.File(str(path)) as f:
+        ch = f.channels()
+        px = ch["RGBA"].pixels[..., :3] if "RGBA" in ch else np.stack([ch[c].pixels for c in "RGB"], -1)
+    return np.ascontiguousarray(px[..., ::-1], np.float32)
+
+
+def luminance(bgr):
+    return bgr @ np.array([0.0722, 0.7152, 0.2126], np.float32)
+
+
+def tonemap(bgr, ev):
+    """Linear scene colour x 2^ev -> ACES fitted curve (Narkowicz) -> sRGB uint8."""
+    x = np.maximum(bgr * 2.0**ev, 0)
+    y = np.clip(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0, 1)
+    y = np.where(y <= 0.0031308, 12.92 * y, 1.055 * np.power(y, 1 / 2.4) - 0.055)
+    return np.round(y * 255).astype(np.uint8)
 
 
 class FisheyeMaps:
@@ -360,7 +387,7 @@ def jpg(img):
     return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, JPEG_Q])[1].tobytes()
 
 
-def capture(level, out, frames, fisheye_gt_every, seed, overrides):
+def capture(level, out, frames, fisheye_gt_every, seed, overrides, persist=False):
     L = {**LEVELS[level], **{k: v for k, v in overrides.items() if v is not None}}
     rng = np.random.default_rng(seed)
     out = Path(out)
@@ -381,7 +408,7 @@ def capture(level, out, frames, fisheye_gt_every, seed, overrides):
     nominal = renders({**{n: mount(*m) for n, m in FISHEYE_MOUNTS.items()},
                        "scene_camera": np.eye(4), "wrist_camera": np.eye(4)}, 0.05)
     ue("spawn_and_play", cams=[dict(name=n, w=r["w"], h=r["h"], fov=r["fov"]) for n, r in nominal.items()],
-       exposure=L["exposure"])
+       exposure=L["exposure"], persist=persist)
     ue_wait(lambda s: s["pie"], "PIE start", 900)
     time.sleep(15)  # let the chair and arm settle
     info = ue("setup", timeout=120)
@@ -393,7 +420,7 @@ def capture(level, out, frames, fisheye_gt_every, seed, overrides):
 
     route = [(x / 100, -y / 100) for x, y in L["route"]] if L.get("route") else pick_route(info["manifest"])
     path = plan(route, frames, L["speed"])
-    job = dict(out=str(work), frames=[[x * 100, -y * 100, -math.degrees(yaw)] for x, y, yaw in path], warmup=1,
+    job = dict(out=str(work), frames=[[x * 100, -y * 100, -math.degrees(yaw)] for x, y, yaw in path], warmup=int(persist),
                self_frames=[0], self_cams=[n for n in rend])
     (out.parent).mkdir(parents=True, exist_ok=True)
     print(f"route {len(route)} pts, {len(path)} frames; rendering {len(rend)} captures a frame", flush=True)
@@ -428,10 +455,10 @@ def capture(level, out, frames, fisheye_gt_every, seed, overrides):
             assert err < 2e-3, err
         cams = {}
         for n in FISHEYES:
-            col = [cv2.imread(str(folder / f"{n}.{f}.png"), cv2.IMREAD_COLOR) for f in FACES]
+            col = [read_rgb_exr(folder / f"{n}.{f}_hdr.exr") for f in FACES]
             dep = [read_exr(folder / f"{n}.{f}.exr") for f in FACES]
             img, rng_m = maps[n].render(col, dep)
-            cams[n] = {"image": jpg(img), "gt": rng_m if k % fisheye_gt_every == 0 else None,
+            cams[n] = {"image": img, "valid": maps[n].valid, "gt": rng_m if k % fisheye_gt_every == 0 else None,
                        "base_from_optical": base_from_opt[n]}
             if k == 0:
                 selfz = [read_exr(folder / f"{n}.{f}_self.exr") for f in FACES]
@@ -441,12 +468,20 @@ def capture(level, out, frames, fisheye_gt_every, seed, overrides):
         for n in OAKS:
             z = read_exr(folder / f"{n}.exr")
             gt = np.where(z < SKY_CM, z / 100, 0).astype(np.float32)
-            cams[n] = {"image": jpg(cv2.imread(str(folder / f"{n}.png"), cv2.IMREAD_COLOR)), "gt": gt,
+            cams[n] = {"image": read_rgb_exr(folder / f"{n}_hdr.exr"), "gt": gt,
                        "depth": oak_noise(gt, rng), "base_from_optical": base_from_opt[n]}
             if k == 0:
                 s = read_exr(folder / f"{n}_self.exr")
                 m = (s < SKY_CM) & (np.abs(s - z) < 1.0)
                 chair[n] = (m, float(m.mean()))
+        if k == 0:  # one exposure for the whole clip: frame 0's median luminance -> 0.18, plus the level's EV offset
+            lum = np.concatenate([luminance(c["image"])[c.get("valid", True) & np.ones(c["image"].shape[:2], bool)]
+                                  for c in cams.values()])
+            ev = float(np.log2(0.18 / max(np.median(lum), 1e-6)) + L["exposure"])
+            print(f"exposure: EV {ev:+.2f} (frame-0 median luminance {np.median(lum):.4g})", flush=True)
+        for c in cams.values():
+            c["image"] = jpg(tonemap(c.pop("image"), ev))
+            c.pop("valid", None)
         writer.add(k / RATE, np.linalg.inv(world_from_base[0]) @ Twb, None, cams)
         secs.append(rec["seconds"])
         shutil.rmtree(folder)
@@ -484,7 +519,8 @@ def capture(level, out, frames, fisheye_gt_every, seed, overrides):
         cv2.imwrite(str(out / "chair_mask" / f"{n}.png"), m.astype(np.uint8) * 255)
     meta = json.loads((out / "meta.json").read_text())
     meta.update(source="ramms-sim", level=level, map=L["map"], preset=L["preset"], seed=L["seed"], rate_hz=RATE,
-                exposure=L["exposure"], speed_mps=L["speed"], noise_seed=seed, chair_actors=info["body"],
+                exposure_ev_offset=L["exposure"], exposure_ev=ev, tonemap="linear scene colour x 2^exposure_ev, ACES "
+                "fitted (Narkowicz), sRGB; one exposure per clip", speed_mps=L["speed"], noise_seed=seed, chair_actors=info["body"],
                 path_length_m=float(np.linalg.norm(np.diff(T[:, :2, 3], axis=0), axis=1).sum()),
                 odom_noise=dict(scale=1.15, yaw_drift_deg_per_m=2.0, yaw_scale_sigma=0.02, step_noise=0.01),
                 chair_mask_format="chair_mask/<cam>.png: uint8, camera resolution, 255 = the pixel sees the chair / "
@@ -673,6 +709,7 @@ def main():
     ap.add_argument("--map")
     ap.add_argument("--level-seed", type=int, help="WorldGen seed")
     ap.add_argument("--exposure", type=float)
+    ap.add_argument("--persist", action="store_true", help="keep a view state per capture (lots of VRAM)")
     ap.add_argument("--fisheye-gt-every", type=int, default=2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--verify", metavar="CLIP")
@@ -682,7 +719,7 @@ def main():
         return
     out = a.out or CLIPS / (a.name or f"sim_{a.level}")
     capture(a.level, out, a.frames, a.fisheye_gt_every, a.seed,
-            dict(preset=a.preset, map=a.map, seed=a.level_seed, exposure=a.exposure))
+            dict(preset=a.preset, map=a.map, seed=a.level_seed, exposure=a.exposure), a.persist)
     verify(out, Path(out) / "contact_sheet.jpg")
 
 

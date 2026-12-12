@@ -10,7 +10,9 @@ sim_capture.py imports this file into the editor once (sys.modules keeps its sta
 The game stays paused: the chair is moved kinematically (teleported onto the floor under each path pose),
 its arm and gripper (physics-simulated, so not carried by a teleport) are put back at the pose they settled
 in. Every capture of a frame happens inside one Python call, so all see the same world state.
-Colour: SCS_FINAL_COLOR_LDR -> PNG. Depth: SCS_SCENE_DEPTH (z-depth, cm) into RGBA32F -> EXR (float32).
+Colour: SCS_SCENE_COLOR_HDR (linear, before post) into RGBA16F -> <name>_hdr.exr; the host exposes and tonemaps
+(without a persistent view state UE applies no exposure, and 32 view states cost > 12 GB VRAM).
+Depth: SCS_SCENE_DEPTH (z-depth, cm) into RGBA32F -> EXR (float32).
 """
 
 import json
@@ -79,8 +81,9 @@ def _post(exposure):
     return p
 
 
-def spawn_and_play(cams, exposure):
-    """cams: [{name, w, h, fov}] (fov horizontal, deg)."""
+def spawn_and_play(cams, exposure, persist=False):
+    """cams: [{name, w, h, fov}] (fov horizontal, deg). persist: keep a view state per capture (temporal
+    history, Lumen caches); 32 of them took the restaurant to 23 GB VRAM, so off by default."""
     actors = u.get_editor_subsystem(u.EditorActorSubsystem)
     for a in actors.get_all_level_actors():
         if _tag(a) is not None:
@@ -90,7 +93,7 @@ def spawn_and_play(cams, exposure):
         a = actors.spawn_actor_from_class(u.SceneCapture2D, u.Vector(0, 0, -10000))
         a.tags = [u.Name(f"{TAG}:{c['name']}")]
         comp = a.get_component_by_class(u.SceneCaptureComponent2D)
-        for k, v in dict(capture_every_frame=False, capture_on_movement=False, always_persist_rendering_state=True,
+        for k, v in dict(capture_every_frame=False, capture_on_movement=False, always_persist_rendering_state=persist,
                          fov_angle=float(c["fov"]), post_process_settings=_post(exposure),
                          post_process_blend_weight=1.0, show_flag_settings=flags).items():
             comp.set_editor_property(k, v)
@@ -161,7 +164,7 @@ def place(rel):
         F, R, U = (u.Vector(*v) for v in r["axes"])
         a.root_component.set_relative_location_and_rotation(u.Vector(*r["loc"]), u.MathLibrary.make_rotation_from_axes(F, R, U),
                                                             False, True)
-        S["rts"][name] = (u.RenderingLibrary.create_render_target2d(S["world"], r["w"], r["h"], u.TextureRenderTargetFormat.RTF_RGBA8),
+        S["rts"][name] = (u.RenderingLibrary.create_render_target2d(S["world"], r["w"], r["h"], u.TextureRenderTargetFormat.RTF_RGBA16F),
                           u.RenderingLibrary.create_render_target2d(S["world"], r["w"], r["h"], u.TextureRenderTargetFormat.RTF_RGBA32F))
 
 
@@ -180,10 +183,10 @@ def _capture(name, folder, warmup, self_only=False):
         comp.set_editor_property("show_only_actors", [])
         return
     comp.set_editor_property("texture_target", rgb)
-    comp.set_editor_property("capture_source", u.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
+    comp.set_editor_property("capture_source", u.SceneCaptureSource.SCS_SCENE_COLOR_HDR)
     for _ in range(1 + warmup):
         comp.capture_scene()
-    u.RenderingLibrary.export_render_target(S["world"], rgb, folder, name + ".png")
+    u.RenderingLibrary.export_render_target(S["world"], rgb, folder, name + "_hdr.exr")
     comp.set_editor_property("texture_target", dep)
     comp.set_editor_property("capture_source", u.SceneCaptureSource.SCS_SCENE_DEPTH)
     comp.capture_scene()
