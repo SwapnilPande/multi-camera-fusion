@@ -26,7 +26,8 @@ specifically wants **matching between cameras and with the OAK-Ds** exploited. F
 - `data/synth` / gengar `~/mcf_scratch/synth60`: analytic checkerboard room (exact GT; poor for matching).
 - gengar `/mnt/data/mcf/clips/sim_*`: RAMMS-Sim (exact GT, chair body in view, OAK-like noisy depth, wobble).
   `frames_wobble.jsonl` also carries noisy wheel odom and the deliberate fisheye calibration error
-  (`meta.json` `perturbation`). `sim_test` is deprecated (its chair_mask misses the seated rider).
+  (`meta.json` `perturbation`). Full sim clip format: docstring of `scripts/sim_capture.py`.
+  `sim_test` is deprecated (its chair_mask misses the seated rider). Benchmarks: `sim_indoor`, `sim_indoor2`.
 - gengar `/mnt/data/mcf/clips/n19`: real, OAKs only (no fisheyes).
 - Real fisheye clips: `scripts/snorlax_clip.sh` once snorlax is online.
 
