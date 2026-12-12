@@ -39,6 +39,14 @@ specifically wants **matching between cameras and with the OAK-Ds** exploited. F
 
 ## Etiquette
 
+**Resource rules (hard; the user asked us not to crash gengar, which other people also use):**
+- Every heavy job on gengar goes through `~/mcf_scratch/guard.sh`: `guard.sh --gpu CMD...` for anything on the GPU
+  (one mcf GPU job at a time, enforced by a lock: wait your turn, never bypass it), `guard.sh CMD...` for heavy CPU
+  jobs (nice + 6 threads). It refuses to start when /home < 6 GB, /mnt/data < 3 GB or RAM available < 10 GB.
+- Keep a single job under ~10 GB VRAM and ~12 GB RAM. No parallel fan-out of processes; no `-j` builds.
+- Delete intermediates you no longer need (PNG frame dirs after mp4s, temp npz). Each agent: < 4 GB of new disk.
+- Never kill or renice processes you didn't start (other users, other agents, the Unreal editor).
+
 - One RTX 3090 on gengar shared by everyone (the Unreal sim holds ~6 GB). Keep each job < ~10 GB, run
   sequentially, never kill another agent's process. `/mnt/data` has < 10 GB free: big scratch goes to gengar
   `~/mcf_scratch` (~19 GB free). git on gengar: `GIT_CONFIG_GLOBAL=/dev/null`.
