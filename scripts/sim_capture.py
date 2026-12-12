@@ -1,28 +1,50 @@
 #!/usr/bin/env python3
 """Simulated clips with exact ground-truth depth from RAMMS-Sim (UE 5.8), in the mcf/dataset.py clip format.
 
-Run on gengar with the editor up (scripts/sim_launch.sh) and the sim env (envs/sim: this package + openexr):
-  ~/mcf_scratch/guard.sh envs/sim/bin/python scripts/sim_capture.py LEVEL [--name sim_x] [--frames 100]
-      [--preset PRE_x --level-seed N --exposure EV]
-  writes ~/mcf_scratch/clips/NAME (gt float16, JPEG q90) and links /mnt/data/mcf/clips/NAME to it
-  envs/sim/bin/python scripts/sim_capture.py --verify CLIP          (round-trip check + contact sheet only)
-LEVEL is a key of LEVELS. The editor half is scripts/sim_ue.py (Python remote execution). One fresh editor per clip
-(sim_launch.sh LEVEL's map; stop it afterwards): PIE is never ended, as that can deadlock the editor.
+Run on gengar, one clip per call, holding the GPU lock (starts and stops its own editor, see sim_clip.sh):
+  ~/mcf_scratch/guard.sh --gpu scripts/sim_clip.sh MAP LOG LEVEL [--name sim_x] [--frames 100] [--seed N]
+      [--out DIR] [--preset PRE_x --level-seed N --exposure EV_OFFSET]
+  default output ~/mcf_scratch/clips/NAME, linked from /mnt/data/mcf/clips/NAME
+  envs/sim/bin/python scripts/sim_capture.py --verify CLIP     (GT checks + contact sheet only)
+LEVEL is a key of LEVELS (WorldGen route from the level's manifest, or an explicit route). The editor half is
+scripts/sim_ue.py (Python remote execution). PIE is never ended (that can hang the editor); the editor is stopped.
 
-The chair follows the level's WorldGen route (smoothed, walking pace, turning in place to come back) with
-the game paused: it is put kinematically on the floor at each 5 Hz pose, arm in the home pose it settled in.
-Cameras (base_link = the chair's root dropped to the floor; mounts from rammp-deployments gen_1_5):
-  fisheye_*     cameras.yaml mounts. Five 92 deg pinhole RGB-D faces (front, left, right, up, down) at the
-                camera centre, resampled into the 1280x800 Kannala-Brandt image (linear) and ray-range GT
-                (nearest face pixel, z / cos); pixels > 100 deg off axis masked. GT on every
-                --fisheye-gt-every'th frame (float16 1280x800 is 2 MB a camera; keeps a clip ~1 GB).
-  scene_camera  world.yaml arm_mount -> cameras.yaml scene_camera, 640x400 pinhole, 97 deg HFOV.
-  wrist_camera  the sim robot's own wrist camera (Gripper_CaptureCamera on the gripper), 640x400, 80 deg HFOV.
-  OAK `gt` = exact z-depth, `depth` = gt with OAK-like noise and dropouts (uint16 mm).
-Records: odom_from_base = ground truth (odom frame = base_link at frame 0), odom_noisy = wheel odometry
-(15 % long, yaw drift), imu = {gyro, accel, q} from the true motion plus noise. frames_wobble.jsonl = what the
-robot would report: odom_from_base = odom_noisy, OAKs wobbling about a pivot 0.3 m below (smooth, 1-3 deg) and
-fixed fisheye calibration errors; both files carry gt_world_from_base; meta.json "perturbation" has the values. chair_mask/<cam>.png marks the pixels that see the chair itself.
+The chair moves kinematically with the game paused: placed on the floor (traced) at each 5 Hz pose of a smoothed,
+speed-limited route, arm held in the home pose it settled in, the seated rider (BP_CrowdCharacter) attached.
+
+Clip format (mcf/dataset.py) plus these sim extras:
+  cameras       base_link = the chair root dropped to the floor (x fwd, y left, z up); mounts = rammp-deployments
+                gen_1_5 (cameras.yaml / world.yaml). fisheye_*: 1280x800 Kannala-Brandt (meta intrinsics), rendered
+                as five 92 deg pinhole faces at the camera centre and resampled; pixels > 100 deg off axis are black
+                with gt 0. scene_camera: 640x400, 97 deg HFOV. wrist_camera: the sim gripper's camera, 640x400, 80 deg.
+  gt            gt/<cam>/<i>.npy float16, m; z-depth (OAKs) / ray range (fisheyes); 0 = no surface (sky, window
+                glass, outside the fisheye field). Frame.gt() returns float32. OAK gt on every frame, fisheye gt on
+                every meta.fisheye_gt_every'th frame (gt_depth null otherwise).
+  depth         OAK sensor depth, uint16 mm: gt + noise (sigma 1 % at 1 m, growing with z^2), edge/far/near (< 25 cm)
+                dropouts and random blob holes.
+  images        JPEG q90 from linear scene colour: one exposure per clip, meta.exposure_ev = log2(0.18 / frame-0
+                median luminance) + meta.exposure_ev_offset, then ACES tonemap + sRGB (meta.tonemap). Same curve for
+                every camera and cube face, so no exposure seams or per-frame flicker.
+  frames.jsonl        truth: odom_from_base = true base pose (odom frame = base at frame 0), true mounts.
+  frames_wobble.jsonl what the robot would report: odom_from_base = noisy wheel odometry, perturbed mounts.
+                Both files carry, per frame: gt_world_from_base (truth, odom frame), odom_noisy, imu = {gyro rad/s,
+                accel m/s^2 (specific force, base axes), q xyzw (orientation + 0.3 deg noise)} from the true motion
+                with bias and noise. Use frames_wobble.jsonl as the method input, frames.jsonl only to score.
+  meta.odom_noise     wheel odometry model: translation x scale (1.15, reads long) x (1 + 1 % step noise), yaw
+                increments x (1 + N(0, yaw_scale_sigma)) + yaw_drift_deg_per_m per metre travelled.
+  meta.perturbation   the injected pose errors, on the true base_from_optical T = [R, t]:
+                T' = [Exp(w) R, p + Exp(w) (t - p) + d], w = rot_deg (rotation vector, deg, base axes), d = trans_m.
+                fisheye_calibration_error[cam]: fixed per clip, p = camera centre, |w| ~ 1 deg, |d| 5 cm (front
+                pair) / 2 cm (others). oak_wobble[cam]: one row per frame, p = pivot_base_m (0.3 m below the camera),
+                each axis a sum of 0.1-0.6 Hz sinusoids, peak 1-3 deg, + ~1 cm shift; independent per OAK.
+  chair_mask/<cam>.png  uint8, camera resolution, 255 = sees the chair / arm / gripper / seated rider, 0 = scene.
+                Rendered once (frame 0, only the chair actors visible, depth-tested against the full render) and
+                valid for every frame (all rigid with the chair). meta.chair_fraction = its share of valid pixels.
+  meta (other)  source, level, map, preset, seed, noise_seed, rate_hz, speed_mps, path_length_m, world_from_odom
+                (UE world in ROS axes, i.e. y flipped, m), chair_actors, render_seconds_per_frame, notes.
+--verify: (1) depth round trip of fisheye GT into every other camera (consistent / occluded / see-through shares);
+(2) pixel check: A's GT lifted to 3D, projected into B, nearest B GT point -> pixel residual per pair and cube face
+(~0.45 px median = nearest-pixel quantisation; a clip must stay < 0.5 px); (3) contact_sheet.jpg.
 """
 
 import argparse
