@@ -111,6 +111,9 @@ def test_recovers_scales_wobble_and_odom_scale():
     ref = truth.copy()
     for f in range(F):
         ref.oak[f, 0, :3, :3] = wob[f] @ truth.oak[f, 0, :3, :3]
+    # the fisheyes' recorded mounts are off by ~1 deg (calibration error)
+    fe_err = Rotation.from_euler("xyz", [[0.8, -0.6, 0.5], [-0.5, 0.7, -0.8]], degrees=True).as_matrix()
+    ref.fe[:, :3, :3] = fe_err @ truth.fe[:, :3, :3]
     st = ref.copy()
     st.W = O.copy()
     plane = (np.array([0, 0, 1.0]), 0.0)
@@ -125,6 +128,8 @@ def test_recovers_scales_wobble_and_odom_scale():
     k = np.exp(st.k)
     oak_err = [np.degrees(np.linalg.norm(Rotation.from_matrix(st.oak[f, 0, :3, :3] @ truth.oak[f, 0, :3, :3].T).as_rotvec()))
                for f in range(F)]
+    fe_rot_err = [np.degrees(np.linalg.norm(Rotation.from_matrix(st.fe[j, :3, :3] @ truth.fe[j, :3, :3].T).as_rotvec()))
+                  for j in range(2)]
     log_err = []
     for f in range(F):
         for i, v in enumerate(cams[:-1]):
@@ -135,7 +140,8 @@ def test_recovers_scales_wobble_and_odom_scale():
             log_err.append(np.median(np.abs(np.log(fixed[ok] / depth[f][i][ok]))))
     before = np.median(np.abs(err[:, 0]))
     print(f"odom scale {k:.3f} (true {1 / 1.18:.3f}); OAK rot err {np.round(oak_err, 2)} deg; "
-          f"scale |log err| {before:.3f} -> {np.mean(log_err):.3f}")
+          f"scale |log err| {before:.3f} -> {np.mean(log_err):.3f}; fisheye rot err {np.round(fe_rot_err, 2)} deg")
     assert abs(k - 1 / 1.18) < 0.02
     assert max(oak_err) < 0.4
+    assert max(fe_rot_err) < 0.25
     assert np.mean(log_err) < 0.25 * before

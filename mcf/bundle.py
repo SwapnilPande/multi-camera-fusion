@@ -16,7 +16,8 @@ Residuals, whitened by their sigma:
   floor  log depth vs the ray's intersection with the floor plane, fixed in base_link (a point-to-plane distance
          would reward shrinking a camera's depths while lowering its mount onto the floor)
   odom   relative pose of consecutive frames (translation x e^k); gyro yaw increment
-  prior  mounts, OAK wobble and its smoothness over time, scale params (absolute and over time)
+  prior  mounts (weight grows with sqrt of the fisheye's data rows; rotation bounded to fe_rot_max), OAK wobble
+         and its smoothness over time, scale params (absolute and over time)
 Data terms and scale smoothness use a Cauchy loss. Levenberg-Marquardt on analytic sparse Jacobians, IRLS weights.
 """
 
@@ -107,6 +108,8 @@ class Sigmas:
     floor: float = 0.05  # log depth
     robust: float = 2.0  # Cauchy scale, in sigmas
     fe_rot: float = 1.5  # deg
+    fe_rot_max: float = 3.0  # deg, hard bound on a fisheye's rotation correction
+    prior_rows: float = 2000.0  # mount prior weight x sqrt(data rows on that fisheye / this): rows are correlated
     fe_trans: float = 0.03
     oak_rot: float = 2.0
     oak_trans: float = 0.01
@@ -334,18 +337,31 @@ def _odom(S, st, L, od, sg, jac):
             S.jac(rows, L.pose(j), Jy)
 
 
-def _priors(S, st, ref, L, sg, robust, jac):
-    def mount_prior(T, T0, col0, sr, stt, name):
+def fe_rows(pb):
+    """Data rows touching each fisheye (both ends of correspondences, floor points)."""
+    V, fe_of, n_fe = pb.rig.V, pb.rig.fe_of, len(pb.ref.fe)
+    cs = [c_ for c in (pb.matches, pb.anchors, pb.overlaps) if c is not None for c_ in (c.ca, c.cb)]
+    if pb.floor is not None and pb.plane is not None:
+        cs.append(pb.floor.c)
+    n = np.zeros(n_fe)
+    for c in cs:
+        n += np.bincount(fe_of[c[c < V]], minlength=n_fe)
+    return n
+
+
+def _priors(S, st, ref, L, sg, robust, jac, fe_w=None):
+    def mount_prior(T, T0, col0, sr, stt, name, wm=None):
         n = len(T)
+        wm = np.ones(n) if wm is None else wm
         c = rotvec(T[:, :3, :3] @ tr(T0[:, :3, :3]))
-        rows = S.res(np.c_[c / np.radians(sr), (T[:, :3, 3] - T0[:, :3, 3]) / stt], None, name)
+        rows = S.res(np.c_[c / np.radians(sr), (T[:, :3, 3] - T0[:, :3, 3]) / stt] * wm[:, None], None, name)
         if jac:
             Jp = np.zeros((n, 6, 6))
             Jp[:, :3, :3] = jl_inv(c) / np.radians(sr)
             Jp[:, 3:, 3:] = I3 / stt
-            S.jac(rows, col0, Jp)
+            S.jac(rows, col0, Jp * wm[:, None, None])
 
-    mount_prior(st.fe, ref.fe, L.fe0 + 6 * np.arange(L.n_fe), sg.fe_rot, sg.fe_trans, "prior_fe")
+    mount_prior(st.fe, ref.fe, L.fe0 + 6 * np.arange(L.n_fe), sg.fe_rot, sg.fe_trans, "prior_fe", fe_w)
     F, O = st.oak.shape[:2]
     if O:
         oak, oak0 = st.oak.reshape(-1, 4, 4), ref.oak.reshape(-1, 4, 4)
@@ -407,7 +423,8 @@ def linearize(st, pb, jac=True):
     if pb.plane is not None:
         _floor(S, st, pb.rig, L, pb.floor, pb.plane, rb, jac)
     _odom(S, st, L, pb.odom, pb.sg, jac)
-    _priors(S, st, pb.ref, L, pb.sg, rb, jac)
+    fe_w = np.sqrt(np.maximum(1.0, fe_rows(pb) / pb.sg.prior_rows)) if pb.sg.prior_rows else None
+    _priors(S, st, pb.ref, L, pb.sg, rb, jac, fe_w)
     r, c = np.concatenate(S.r), np.concatenate(S.c)
     J = sp.csr_matrix((np.concatenate(S.X), (np.concatenate(S.I), np.concatenate(S.J))), shape=(S.n, L.n)) if jac else None
     return r, c, J, S.seg, L
@@ -437,6 +454,17 @@ def apply(st, dx, L):
     return st
 
 
+def clamp_mounts(st, ref, max_deg):
+    """Pull any fisheye rotation correction beyond max_deg back onto the bound."""
+    c = rotvec(st.fe[:, :3, :3] @ tr(ref.fe[:, :3, :3]))
+    a = np.linalg.norm(c, axis=1)
+    over = a > np.radians(max_deg)
+    if over.any():
+        c[over] *= (np.radians(max_deg) / a[over])[:, None]
+        st.fe[over, :3, :3] = expm(c[over]) @ ref.fe[over, :3, :3]
+    return st
+
+
 def solve(st, pb, iters=20, verbose=True):
     """Levenberg-Marquardt with Cauchy IRLS. Returns the refined State."""
     r, c, J, _, L = linearize(st, pb)
@@ -452,7 +480,7 @@ def solve(st, pb, iters=20, verbose=True):
         while True:
             dx = spsolve(H + sp.diags(lam * dH + 1e-9 + 1e12 * held), -np.where(held, 0, g))
             dx[held] = 0
-            st2 = apply(st, dx, L)
+            st2 = clamp_mounts(apply(st, dx, L), pb.ref, pb.sg.fe_rot_max)
             r2, c2, _, _, _ = linearize(st2, pb, jac=False)
             cost2 = robust_cost(r2, c2)
             if cost2 < cost:

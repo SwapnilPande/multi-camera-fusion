@@ -185,10 +185,12 @@ def main():
     ap.add_argument("--overlaps-per-frame", type=int, default=3000, help="dense cross-fisheye depth rows (0 = off)")
     ap.add_argument("--max-matches", type=int, default=400000)
     ap.add_argument("--fe-trans", action="store_true", help="also refine fisheye mount translations")
+    ap.add_argument("--prior-rows", type=float, default=Sigmas.prior_rows, help="mount prior row normalisation (0 = off)")
+    ap.add_argument("--tag", default="", help="suffix for the output dir")
     ap.add_argument("--gate-px", type=float, default=40.0, help="drop matches off by more than this at the initial state")
     a = ap.parse_args()
     t0 = time.time()
-    sg = Sigmas()
+    sg = Sigmas(prior_rows=a.prior_rows)
     clip, frames, flat, rig, oaks, fes, init = setup(a.clip, a.model, a.perturbed, a.holdout, a.frames)
     if a.no_init:
         init = None
@@ -211,7 +213,7 @@ def main():
               f"{np.mean([rot_deg(st.oak[k, j, :3, :3] @ ref.oak[k, j, :3, :3].T) for k in range(len(frames)) for j in range(len(oaks))] or [0]):.2f} deg", flush=True)
 
     tags = "".join(["_pert" if a.perturbed else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noinit" if a.no_init else "",
-                    "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
+                    "".join(f"_no-{h.split('_')[0]}" for h in a.holdout), a.tag])
     out = Path(a.clip) / "out" / f"C_{a.model}{tags}"
     out.mkdir(parents=True, exist_ok=True)
     V = rig.V
