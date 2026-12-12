@@ -6,7 +6,7 @@
 
 Fisheye mounts: --calib rot (default) re-fits each fisheye's rotation from same-frame cross-fisheye and fisheye<->OAK
 matches; --mounts-from takes another method's view_T. Calibration error vs the true mounts is logged when the clip
-has them (report only). Tags: _nocal, _m<letter>, _notemp, _no-<oak>, _od<step>.
+has them (report only). Tags: _nocal, _m<METHOD minus model>, _notemp, _no-<oak>, _od<step>.
 
 Needs CLIP/pred/<model>/ (scripts/predict_clip.py) and CLIP/matches/matches.npz (scripts/match_clip.py).
 Sparse points (mcf/tri.py) -> CLIP/sparse/T<tags>.npz (k = frame, c = view index, u, v, z view z-depth, sig log-depth
@@ -231,7 +231,7 @@ def main():
     odom = np.stack([odom_of(clip.records[i]) for i in frames])
 
     tags = "".join(["_pert" if a.perturbed else "", {"none": "_nocal", "rot": "", "full": "_calt"}[a.calib],
-                    f"_m{a.mounts_from.split('_')[0]}" if a.mounts_from else "", "_notemp" if a.no_temporal else "",
+                    f"_m{a.mounts_from.replace(a.model + '_', '')}" if a.mounts_from else "", "_notemp" if a.no_temporal else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     sp_file = root / "sparse" / f"T{tags}.npz"
     if a.reuse_sparse and sp_file.exists():
