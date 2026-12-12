@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+data/
+out/
+third_party/
+*.npz
+*.egg-info/

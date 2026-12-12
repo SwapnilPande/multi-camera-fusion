@@ -1,0 +1,24 @@
+[project]
+name = "mcf"
+version = "0.1.0"
+description = "Multi-camera depth fusion: 6 fisheyes + 2 OAK-D + odom/IMU"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "numpy<2.3",
+  "opencv-python-headless",
+  "scipy",
+  "rosbags",
+  "pyyaml",
+  "open3d",
+  "matplotlib",
+]
+
+[tool.uv]
+package = true
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["mcf"]
