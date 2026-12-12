@@ -6,7 +6,8 @@ Run on gengar with the editor up (scripts/sim_launch.sh) and the sim env (envs/s
       [--preset PRE_x --level-seed N --exposure EV]
   writes ~/mcf_scratch/clips/NAME (gt float16, JPEG q90) and links /mnt/data/mcf/clips/NAME to it
   envs/sim/bin/python scripts/sim_capture.py --verify CLIP          (round-trip check + contact sheet only)
-LEVEL is a key of LEVELS. The editor half is scripts/sim_ue.py (Python remote execution).
+LEVEL is a key of LEVELS. The editor half is scripts/sim_ue.py (Python remote execution). One fresh editor per clip
+(sim_launch.sh LEVEL's map; stop it afterwards): PIE is never ended, as that can deadlock the editor.
 
 The chair follows the level's WorldGen route (smoothed, walking pace, turning in place to come back) with
 the game paused: it is put kinematically on the floor at each 5 Hz pose, arm in the home pose it settled in.
@@ -55,7 +56,7 @@ LEVELS = {
     "restaurant": dict(map="/Game/Fab/RestaurantScene/Maps/Showcase", preset=None, seed=None, exposure=-0.5, speed=0.65,
                        route=[(250, -205), (-180, -205), (-180, 318), (250, 318)]),
     # the same restaurant's other half (by the windows and the bar), disjoint from "restaurant"'s route
-    "restaurant2": dict(map="/Game/Fab/RestaurantScene/Maps/Showcase", preset=None, seed=None, exposure=-0.5, speed=0.65,
+    "restaurant2": dict(map="/Game/Fab/RestaurantScene/Maps/Showcase", preset=None, seed=None, exposure=-1.0, speed=0.65,
                         route=[(450, -60), (630, 40), (680, 280)]),
     "downtown": dict(map="/Game/Maps/Gen/Map_Gen_Downtown", preset=None, seed=None, exposure=0.0, speed=1.2),
 }
@@ -488,8 +489,8 @@ def capture(level, out, frames, fisheye_gt_every, seed, overrides, persist=False
         done.unlink()
         if k % 10 == 0:
             print(f"frame {k}: render {rec['seconds']:.1f} s", flush=True)
-    writer.close()
-    ue("stop")
+    writer.close()  # PIE is left running: ending it intermittently deadlocks the editor (Pixel Streaming
+    # teardown), so the editor is stopped after each clip instead (sim_launch.sh starts a fresh one per clip)
 
     # odometry, IMU, perturbations; rewrite frames.jsonl with them, write frames_wobble.jsonl
     T = np.stack([np.linalg.inv(world_from_base[0]) @ W for W in world_from_base])
@@ -661,7 +662,7 @@ def verify(clip_dir, sheet):
     for r in rows:
         print("%3d %-20s -> %-20s %6d %.5f %.3f %.3f %.3f" % r)
     n = np.array([r[3] for r in rows])
-    med = float(np.median([r[4] for r in rows]))
+    med = float(np.nanmedian([r[4] for r in rows]))
     see = float(np.sum(n * [r[7] for r in rows]) / n.sum())
     prow = pixel_check(clip, ks[:: max(len(ks) // 3, 1)][:3])
     print("pixel check (frame, A, A face, B, n, median |r| px, median du, dv):")
