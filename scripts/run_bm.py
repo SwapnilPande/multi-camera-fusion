@@ -14,6 +14,7 @@ model's OAK depth `oak_depth_<oak>`) and summary.json (seconds / peak VRAM per f
 """
 
 import argparse
+import functools
 import json
 import sys
 import time
@@ -53,8 +54,9 @@ class Sparse:
     """Sparse metric z-depth points on the fisheye views from the clip's matches: arrays f, c, u, v, z, src
     (src 0 = triangulated, 1 = OAK depth transfer)."""
 
-    def __init__(self, clip, flat, kinds, holdout, masks, min_conf=0.5, min_angle=2.0, max_gap=0.03, max_z=8.0,
-                 temporal=True):
+    def __init__(self, clip, flat, kinds, holdout, masks, cam_T=None, min_conf=0.5, min_angle=2.0, max_gap=0.03,
+                 max_z=8.0, temporal=True):
+        """cam_T(frame, cam index, name) -> base_from_optical (default: the clip's recorded poses)."""
         z = np.load(Path(clip.root) / "matches" / "matches.npz")
         names = list(z["cams"])
         V = len(flat)
@@ -66,13 +68,7 @@ class Sparse:
 
         def T(f, c):
             if (f, c) not in pose:
-                fr = clip[f]
-                if c < V:
-                    n, v = flat[c]
-                    Tc = posed(v, fr.cams[n].base_from_optical).base_from_optical
-                else:
-                    Tc = fr.cams[names[c]].base_from_optical
-                pose[f, c] = odom(clip, f) @ Tc
+                pose[f, c] = odom(clip, f) @ (cam_T or recorded_T(clip, flat))(f, c, names[c])
             return pose[f, c]
 
         f0 = clip[int(fa.min())]
@@ -168,6 +164,16 @@ class Sparse:
         return np.where(ok, np.exp(out / np.maximum(cnt, 1)), 0).astype(np.float32)
 
 
+def recorded_T(clip, flat):
+    def T(j, c, name):
+        fr = clip[j]
+        if c < len(flat):
+            n, v = flat[c]
+            return posed(v, fr.cams[n].base_from_optical).base_from_optical
+        return fr.cams[name].base_from_optical
+    return T
+
+
 def odom(clip, i):
     """odom_from_base as the robot reports it (sim clips carry a noisy copy)."""
     r = clip.records[i]
@@ -218,11 +224,11 @@ def to_size(x, W, H):
     return (x[0], cv2.resize(x[1], (W, H), interpolation=cv2.INTER_LINEAR), K, x[3], d, x[5])
 
 
-def infer(model, items, sd, free, a):
-    """One MapAnything call. Returns [(depth, conf)], world_from_cam_pred | None, seconds, peak GB."""
+def infer(model, items, sd, known, a):
+    """One MapAnything call (known: per item, pose given). Returns [(depth, conf)], world_from_cam_pred | None,
+    seconds, peak GB."""
     import predict_depth as PD
     import torch
-    known = np.array([not (x[5] and x[0] in free) for x, _, _ in items])
     rgbs = [cv2.cvtColor(x[1], cv2.COLOR_BGR2RGB) for x, _, _ in items]
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
@@ -234,6 +240,35 @@ def infer(model, items, sd, free, a):
     return res, c2w, time.time() - t0, torch.cuda.max_memory_allocated() / 2**30
 
 
+def calibrate(model, frame_items, flat, V, recorded, a):
+    """Fisheye mount rotations from MapAnything: on each frame only the first fisheye's views have a given pose (the
+    OAKs are free; their sensor depth sets the scale); every other view's predicted pose gives its fisheye's mount.
+    Robust mean over views and frames; translations stay as recorded (MapAnything's are off by ~8 cm on synth60).
+    Returns {fisheye: base_from_optical}, per-fisheye spread (deg)."""
+    from scipy.spatial.transform import Rotation
+    anchor = flat[0][0]
+    est = {}
+    for items in frame_items:
+        known = np.array([not x[5] and k < V and flat[k][0] == anchor for x, _, k in items])
+        H, W = items[0][0][1].shape[:2]
+        sd = np.stack([x[4] if (x[5] and x[4] is not None) else np.zeros((H, W), np.float32) for x, _, _ in items])
+        _, c2w, _, _ = infer(model, items, sd, known, a)
+        for (x, _, k), T in zip(items, c2w):
+            if not x[5] and flat[k][0] != anchor:
+                est.setdefault(flat[k][0], []).append(T @ np.linalg.inv(flat[k][1].optical_from_view))
+    mounts, spread = {}, {}
+    for n, Ts in est.items():
+        Ts = np.stack(Ts)
+        R = Rotation.from_matrix(Ts[:, :3, :3])
+        dev = (R * R.mean().inv()).magnitude()
+        ok = dev <= max(3 * np.median(dev), np.radians(0.5))
+        M = np.eye(4)
+        M[:3, :3] = R[ok].mean().as_matrix()
+        M[:3, 3] = recorded[n][:3, 3]
+        mounts[n], spread[n] = M, float(np.degrees(np.median(dev)))
+    return mounts, spread
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("clip")
@@ -241,6 +276,7 @@ def main():
     ap.add_argument("--t-sparse", default=None, help="use approach T's sparse points (CLIP/sparse/T<tags>.npz) instead")
     ap.add_argument("--gate", type=float, default=0.0,
                     help="two passes: drop sparse points off the no-sparse pass by more than this |log| (0 = off)")
+    ap.add_argument("--calib", type=int, default=0, help="estimate fisheye mounts with MapAnything on N frames first")
     ap.add_argument("--poses-from", default=None, help="method under CLIP/out whose view_T / oak_T_* are the given poses")
     ap.add_argument("--oak-pose", choices=["free", "given"], default="given")
     ap.add_argument("--view-pose", choices=["given", "pred"], default="given",
@@ -264,30 +300,60 @@ def main():
     tags = "".join(["_" + src, f"_g{a.gate:g}" if a.gate else "", f"_oak{a.oak_pose}",
                     "".join(f"_free-{o.split('_')[0]}" for o in a.free_oak if a.oak_pose == "given"),
                     f"_past{a.past}" if a.past else "", "" if a.long == 518 else f"_L{a.long}",
-                    f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", "_vpred" if a.view_pose == "pred" else "", "_pert" if a.perturbed else "",
+                    f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", f"_cal{a.calib}" if a.calib else "",
+                    "_vpred" if a.view_pose == "pred" else "", "_pert" if a.perturbed else "",
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     out = Path(a.clip) / "out" / f"BM_mapanything{tags}"
     out.mkdir(parents=True, exist_ok=True)
+    print(f"out: {out.name}", flush=True)
     views = clip_views(clip)
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
     nv, V = (len(views[flat[0][0]]) if flat else 1), len(flat)
     masks = masks_for(a.clip, flat)
-    sp = Sparse.from_t(a.t_sparse) if a.t_sparse else Sparse(clip, flat, kinds, a.holdout, masks) if kinds else None
-    if sp:
-        print(f"sparse points: {sp.counts()}", flush=True)
     pose_src = Path(a.clip) / "out" / a.poses_from if a.poses_from else None
+    mounts = {}  # fisheye -> base_from_optical from --calib
+    rec = recorded_T(clip, flat)
+
+    @functools.lru_cache(maxsize=8)
+    def poses_of(j):
+        r = np.load(pose_src / f"{j:06d}.npz")
+        return {k: r[k] for k in r.files if k == "view_T" or k.startswith("oak_T_")}
+
+    def cam_T(j, c, name):
+        """base_from_optical of view c (< V) / OAK `name` at frame j: --poses-from, else --calib mounts, else recorded."""
+        if pose_src is not None:
+            r = poses_of(j)
+            if c < V:
+                return r["view_T"][c]
+            if f"oak_T_{name}" in r:
+                return r[f"oak_T_{name}"]
+        if c < V and flat[c][0] in mounts:
+            return mounts[flat[c][0]] @ flat[c][1].optical_from_view
+        return rec(j, c, name)
 
     def views_of(j, world_from_base, holdout):
-        """frame_views of frame j, with the poses of --poses-from if given."""
+        """frame_views of frame j (OAK inputs masked and at the view size), placed by cam_T."""
         xs = frame_views(clip[j], views, world_from_base, holdout)
-        if pose_src is None:
-            return xs
-        r = np.load(pose_src / f"{j:06d}.npz")
-        return [(x[0], x[1], x[2], world_from_base @ (r["view_T"][k] if k < V else r.get(f"oak_T_{x[0]}", x[3])),
-                 x[4], x[5]) if (k < V or f"oak_T_{x[0]}" in r) else x for k, x in enumerate(xs)]
+        xs = [(x[0], x[1], x[2], world_from_base @ cam_T(j, k, x[0]), x[4], x[5]) for k, x in enumerate(xs)]
+        H, W = xs[0][1].shape[:2]
+        xs = [(*x[:4], np.where(masks[x[0]], 0, x[4]), x[5]) if (x[5] and x[4] is not None and x[0] in masks) else x
+              for x in xs]  # no OAK depth on the chair / rider
+        return [to_size(x, W, H) for x in xs]
 
     import predict_depth as PD
     model = PD.load_mapanything()
+    if a.calib:
+        cal = np.linspace(0, len(clip) - 1, a.calib).round().astype(int)
+        mounts, spread = calibrate(model, [[(x, j, k) for k, x in enumerate(views_of(j, np.eye(4), a.holdout))]
+                                           for j in cal], flat, V,
+                                  {n: clip[0].cams[n].base_from_optical for n in views}, a)
+        (out / "mounts.json").write_text(json.dumps({"frames": cal.tolist(), "spread_deg": spread,
+                                                      "mounts": {n: M.tolist() for n, M in mounts.items()}}, indent=1))
+        print("calibrated mounts, spread deg:", {n[8:]: round(x, 2) for n, x in spread.items()}, flush=True)
+    sp = (Sparse.from_t(a.t_sparse) if a.t_sparse else
+          Sparse(clip, flat, kinds, a.holdout, masks, cam_T) if kinds else None)
+    if sp:
+        print(f"sparse points: {sp.counts()}", flush=True)
     frames = range(len(clip))[slice(*[int(x) if x else None for x in a.frames.split(":")])] if a.frames else range(len(clip))
     summ = json.loads((out / "summary.json").read_text()) if (out / "summary.json").exists() else {"frames": {}}
     for i in list(frames)[::a.every]:
@@ -296,9 +362,6 @@ def main():
         world = np.linalg.inv(odom(clip, i))  # world = this frame's base_link
         cur = views_of(i, np.eye(4), a.holdout)
         H, W = cur[0][1].shape[:2]
-        cur = [(*x[:4], np.where(masks[x[0]], 0, x[4]), x[5]) if (x[5] and x[4] is not None and x[0] in masks) else x
-               for x in cur]  # no OAK depth on the chair / rider
-        cur = [to_size(x, W, H) for x in cur]
         items = [(x, i, k) for k, x in enumerate(cur)]  # (item, frame, index in frame_views)
         for p in range(1, a.past + 1):
             j = i - p * a.stride
@@ -307,16 +370,17 @@ def main():
             items += [(x, j, k) for k, x in enumerate(views_of(j, world @ odom(clip, j), ["all"]))
                       if not x[5] and k % nv in play]
         zero = np.zeros((H, W), np.float32)
+        known = np.array([not (x[5] and x[0] in free) for x, _, _ in items])
         oak_sd = [(zero if x[4] is None else x[4]) if x[5] else zero for x, _, _ in items]
         dt = vram = 0.0
         kept = None
         if sp is not None and a.gate:
-            res, _, t, g = infer(model, items, np.stack(oak_sd), free, a)
+            res, _, t, g = infer(model, items, np.stack(oak_sd), known, a)
             dt, vram = dt + t, max(vram, g)
             kept = sum(sp.gate(fr, k, d, a.gate) for (x, fr, k), (d, _) in zip(items, res) if not x[5])
         sd = np.stack([sp.depth(fr, k, H, W) if (sp is not None and not x[5]) else s
                        for (x, fr, k), s in zip(items, oak_sd)])
-        res, c2w, t, g = infer(model, items, sd, free, a)
+        res, c2w, t, g = infer(model, items, sd, known, a)
         dt, vram = dt + t, max(vram, g)
         depth = np.zeros((V, H, W), np.float16)
         oak_T = {}
