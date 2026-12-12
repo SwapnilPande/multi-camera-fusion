@@ -51,10 +51,16 @@ def setup(clip_dir, model, perturbed, holdout=(), frames_slice=None):
     return clip, frames, flat, rig, oaks, fes, init
 
 
-def init_state(clip, frames, flat, rig, oaks, fes, init):
+def odometry(clip, frames, perturbed):
+    """odom_from_base per frame; perturbed sim clips use their noisy wheel odometry (odom_noisy) as the robot would."""
+    key = "odom_noisy" if perturbed and all("odom_noisy" in clip.records[i] for i in frames) else "odom_from_base"
+    return np.stack([np.array(clip.records[i][key]) for i in frames])
+
+
+def init_state(clip, frames, flat, rig, oaks, fes, init, perturbed=False):
     """(initial State, reference State = recorded mounts / OAK poses used as prior centres)."""
     recs = [clip[i] for i in frames]
-    O = np.stack([f.odom_from_base for f in recs])
+    O = odometry(clip, frames, perturbed)
     W = np.linalg.inv(O[0]) @ O
     fe = np.stack([recs[0].cams[n].base_from_optical for n in fes])
     oak = np.stack([[f.cams[o].base_from_optical for o in oaks] for f in recs]).reshape(len(frames), len(oaks), 4, 4)
@@ -178,10 +184,10 @@ def main():
     if a.no_init:
         init = None
     print(f"{len(frames)} frames, {rig.V} views, OAKs {oaks}; init from {init}")
-    st, ref = init_state(clip, frames, flat, rig, oaks, fes, init)
+    st, ref = init_state(clip, frames, flat, rig, oaks, fes, init, a.perturbed)
     plane = clip_floor(clip, frames[::max(1, len(frames) // 30)], oaks)
     print("floor:", None if plane is None else (plane[0].round(3), round(float(plane[1]), 3)))
-    pb = Problem(rig, ref, plane=plane, sg=sg, odom=Odom(np.stack([clip[i].odom_from_base for i in frames]),
+    pb = Problem(rig, ref, plane=plane, sg=sg, odom=Odom(odometry(clip, frames, a.perturbed),
                                                          None if a.no_gyro else gyro_dyaw(clip, frames)))
     if not a.no_matches:
         pb.matches = load_matches(clip, a.model, frames, flat, rig, oaks, sg, st)
