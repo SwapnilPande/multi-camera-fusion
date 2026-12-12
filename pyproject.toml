@@ -11,6 +11,7 @@ dependencies = [
   "pyyaml",
   "open3d",
   "matplotlib",
+  "moderngl>=5.13.0",
 ]
 
 [tool.uv]
