@@ -104,7 +104,7 @@ class Sigmas:
     px: float = 1.0
     logd: float = 0.05  # match log-depth consistency
     anchor: float = 0.05  # OAK depth vs scaled view depth (log)
-    overlap: float = 0.05  # scaled view depth vs another fisheye's scaled view depth (log), dense
+    overlap: float = 0.02  # scaled view depth vs another fisheye's scaled view depth (log), dense
     floor: float = 0.05  # log depth
     robust: float = 2.0  # Cauchy scale, in sigmas
     fe_rot: float = 1.5  # deg
