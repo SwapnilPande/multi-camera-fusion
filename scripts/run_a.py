@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Approach A: single-view metric depth per view -> per-view smooth scale fix (OAK anchors, cross-camera overlap,
-floor) -> per-frame OAK re-registration (wobble) -> re-solve. Optionally refines the fisheye mounts over the clip.
+floor; chair pixels from CLIP/chair_mask dropped) -> per-frame OAK re-registration (wobble) -> re-solve.
+Optionally refines the fisheye mounts over the clip.
 
   python scripts/run_a.py CLIP --model M [--holdout scene_camera] [--refine-fisheyes] [--wobble]
 
@@ -14,6 +15,7 @@ import json
 import sys
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -23,7 +25,13 @@ from mcf.register import register  # noqa: E402
 from mcf.views import depth_to_points, posed, clip_views  # noqa: E402
 
 
-def load_frame(clip, i, pred_dir, views, fisheye_T, frames_file_cams=None):
+def chair_masks(clip_root):
+    """{camera name: bool mask of the chair body (+ rider/arm)} from CLIP/chair_mask/<cam>.png; {} if none."""
+    md = Path(clip_root) / "chair_mask"
+    return {p.stem: cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0 for p in md.glob("*.png")} if md.is_dir() else {}
+
+
+def load_frame(clip, i, pred_dir, views, fisheye_T, chair={}):
     f = clip[i]
     pr = np.load(pred_dir / f"{i:06d}.npz")
     items, k = [], 0
@@ -36,7 +44,8 @@ def load_frame(clip, i, pred_dir, views, fisheye_T, frames_file_cams=None):
             k += 1
             if T is None:
                 continue
-            items.append(Item(posed(v, T), d, v.valid & (d > 0), n))
+            off = ~(v.sample(chair[n].astype(np.uint8), cv2.INTER_NEAREST) > 0) if n in chair else True
+            items.append(Item(posed(v, T), d, v.valid & (d > 0) & off, n))
     return f, items
 
 
@@ -58,8 +67,9 @@ def clip_floor(clip, frames, oak_names):
     return n, m[3]
 
 
-def solve_frame(f, items, oak_names, prev_p, floor, wobble):
+def solve_frame(f, items, oak_names, prev_p, floor, wobble, chair={}):
     depths = {o: f.depth(o) for o in oak_names if o in f.cams}
+    depths = {o: np.where(chair[o], 0, z) if z is not None and o in chair else z for o, z in depths.items()}
     names = [o for o, z in depths.items() if z is not None]
     anchors_nom = [(f.cams[o], depths[o]) for o in names]
     corr = {o: np.eye(4) for o in names}
@@ -79,13 +89,13 @@ def solve_frame(f, items, oak_names, prev_p, floor, wobble):
     return p, corr
 
 
-def refine_fisheyes(clip, pred_dir, views, frames, oak_names, floor):
+def refine_fisheyes(clip, pred_dir, views, frames, oak_names, floor, chair={}):
     """One rigid correction per fisheye: median over frames of ICP(its corrected points -> everything else)."""
     from scipy.spatial.transform import Rotation
     corrs = {n: [] for n in views}
     for i in frames:
-        f, items = load_frame(clip, i, pred_dir, views, {})
-        p, oak_corr = solve_frame(f, items, oak_names, None, floor, wobble=True)
+        f, items = load_frame(clip, i, pred_dir, views, {}, chair)
+        p, oak_corr = solve_frame(f, items, oak_names, None, floor, wobble=True, chair=chair)
         fixed = apply_scales(items, p)
         per = {n: [] for n in views}
         for it, d in zip(items, fixed):
@@ -137,19 +147,20 @@ def main():
     oak_names = [o for o in OAKS if o not in a.holdout]
     f0 = clip[frames[0]]
     views = clip_views(clip)
+    chair = chair_masks(a.clip)
 
     floor = clip_floor(clip, frames[::max(1, len(frames) // 30)], oak_names)
     print("floor:", None if floor is None else (floor[0].round(3), round(float(floor[1]), 3)))
     fisheye_T = {}
     if a.refine_fisheyes:
-        C = refine_fisheyes(clip, pred_dir, views, frames[::max(1, len(frames) // 15)], oak_names, floor)
+        C = refine_fisheyes(clip, pred_dir, views, frames[::max(1, len(frames) // 15)], oak_names, floor, chair)
         fisheye_T = {n: C[n] @ f0.cams[n].base_from_optical for n in C}
         (out / "fisheye_T.json").write_text(json.dumps({n: T.tolist() for n, T in fisheye_T.items()}))
 
     prev_p = None
     for i in frames:
-        f, items = load_frame(clip, i, pred_dir, views, fisheye_T)
-        p, corr = solve_frame(f, items, oak_names, prev_p, floor, a.wobble)
+        f, items = load_frame(clip, i, pred_dir, views, fisheye_T, chair)
+        p, corr = solve_frame(f, items, oak_names, prev_p, floor, a.wobble, chair)
         prev_p = p
         fixed = apply_scales(items, p)
         np.savez_compressed(out / f"{i:06d}.npz", views=np.stack(fixed).astype(np.float16),
