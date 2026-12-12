@@ -44,9 +44,17 @@ Outdoors (sim_outdoor) is weaker: C 0.20 vs A 0.25; the OAKs see sky / > 6 m, to
 - `scripts/render_videos.py CLIP METHOD OUT`: videos with the 8 camera feeds on top, fisheye + OAK depth:
   point splat and RammpUI Projective Grid Mapping (as `Shaders/Private/RammsPGM.ush`, OpenGL via EGL) in
   chase / orbit / top shots, and a bird's-eye map coloured by distance to the chair.
+- `scripts/run_fuse.py CLIP METHOD`: TSDF-fused version of any method (same output format, so everything below works on it).
 - `scripts/pointcloud.py` (PLY + splat), `scripts/export_ui_bag.py` (bag for RammpUI).
 
 ## Ideas / next steps
+
+Done 2026-12-12 — **TSDF fusion** (`scripts/run_fuse.py`): all views + OAK depth into one volume, keep only surface seen by
+>= 2 views, render back into the views. On T+C: views abs_rel 0.065 -> 0.052 (sim_indoor) / 0.062 -> 0.058 (sim_indoor2),
+held-out scene OAK 0.161 -> **0.082** / 0.127 -> **0.054**, seams 0.025 -> 0.001, >10% outliers halved; costs ~17%
+coverage (single-view surface, e.g. floor right at the chair; accuracy over coverage by choice). Fusion also repairs
+broken views (T+C's front_right right view was at -0.85 log error from the rider's leg). Temporal windows add coverage
+but carve thin near obstacles (chair legs) unless guarded — not the default. Error breakdown: `scripts/noise_diag.py`.
 
 - [ ] **Dense stereo to anchor the mono depth.** We already calibrate mono depth with *sparse* stereo (triangulated
   keypoints). Go dense: learned stereo (FoundationStereo / RAFT-Stereo) on the overlapping fisheye view pairs with
@@ -55,12 +63,16 @@ Outdoors (sim_outdoor) is weaker: C 0.20 vs A 0.25; the OAKs see sky / > 6 m, to
   smeared to 3 m, which no smooth correction can fix). Caveats: overlaps are at the distorted lens edges;
   baselines are tens of cm, so error grows ~depth²/baseline. First experiment: dense anchors into T, compare
   against 0.062-0.065.
+- [ ] **Left-side depth bias:** after fusion, side_left / rear_left read +2-2.5% far in every view and frame (others
+  ~0.5%). Not the mounts (all within ~1 cm / 0.2 deg, common offset). Likely anchoring: with the scene OAK held out only
+  the wrist OAK anchors scale, and it sees front/right. Check with both OAKs, and per-camera scale from OAK overlap.
+- [ ] Edges still hold ~40% of the remaining >10% outliers (mono depth smears object boundaries).
 - [ ] **Multi-view / plane-sweep stereo over time** (cameras x frames with refined poses) as the next step after pairwise.
 - [ ] **OAK-pose fallback in C** when the calib gate rejects (outdoor: held-out scene OAK made wrist rotation
   worse, 0.67° -> 4.45°).
 - [ ] Down-weight distant OAK anchors in A / AM (OAK stereo noise grows with depth).
-- [ ] Mask the chair / rider body in the renders and UI export (mono depth on the rider is the worst error).
-- [ ] Temporal fusion (TSDF) of per-frame depth with refined poses.
+- [x] Mask the chair / rider body in the renders (`render_videos.py`; UI export still to do).
+- [ ] Temporal TSDF: needs better world poses (C's are ~a voxel off) before it stops carving thin obstacles.
 - [ ] **Real data:** snorlax bag -> `snorlax_clip.sh` -> C calib -> T / BM -> `export_ui_bag.py` -> RammpUI render
   (blocked: snorlax offline).
 - [ ] RammpUI PGM defaults cut at 3 m and 3 cm/px edge stretch; the fused depth is good past 3 m. Revisit

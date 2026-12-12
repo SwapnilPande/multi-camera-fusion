@@ -2,7 +2,9 @@
 """TSDF fusion of a method's per-view depths (+ OAK sensor depth), rendered back into every view.
 
 Overlapping views that disagree are averaged and points another view looks through are carved away, so the
-output has no doubled surfaces or floaters and its seams agree by construction. Same output format as the
+output has no doubled surfaces or floaters and its seams agree by construction. Only surface seen by >= 2 views
+(an OAK counts --oak-weight times) is kept: accuracy over coverage (holes where one view alone sees, e.g. the
+floor right at the chair). Same output format as the
 input method, so evaluate.py / render_videos.py / export_ui_bag.py work on it unchanged.
 
   python scripts/run_fuse.py CLIP METHOD [--voxel 0.03] [--trunc 4] [--oak-weight 3] [--weight-min 1] [--fill none|all|agreed]
@@ -71,7 +73,9 @@ def main():
     ap.add_argument("--voxel", type=float, default=0.03)
     ap.add_argument("--trunc", type=float, default=4.0, help="truncation in voxels")
     ap.add_argument("--oak-weight", type=int, default=3, help="OAK depth integrated this many times")
-    ap.add_argument("--weight-min", type=float, default=1.0)
+    ap.add_argument("--weight-min", type=float, default=1.0,
+                    help="keep surface where weight > this; one view adds 1, so the default 1 = seen by >= 2 views "
+                         "(a consensus filter: 0.5 keeps single-view surface, +13 pts coverage but abs_rel 0.052 -> 0.074)")
     ap.add_argument("--max-depth", type=float, default=8.0)
     ap.add_argument("--all-oaks", action="store_true")
     ap.add_argument("--every", type=int, default=1)
