@@ -8,6 +8,7 @@ floor right at the chair). Same output format as the
 input method, so evaluate.py / render_videos.py / export_ui_bag.py work on it unchanged.
 
   python scripts/run_fuse.py CLIP METHOD [--voxel 0.03] [--trunc 4] [--oak-weight 3] [--weight-min 1] [--fill none|all|agreed]
+      [--stereo NAME [--stereo-weight 3]]
       [--window W --poses-from C_METHOD]
 
 OAKs: only those the method used (it has oak_T_<oak>), so a held-out OAK stays held out; --all-oaks adds the
@@ -43,6 +44,8 @@ def fuse(images, voxel, trunc, max_depth):
     vbg = o3d.t.geometry.VoxelBlockGrid(("tsdf", "weight"), (o3c.float32, o3c.float32), ((1), (1)),
                                         voxel, 16, 60000, CPU)
     for z, K, T, reps in images:
+        if not (z > 0).any():  # Open3D aborts on an image that touches no block
+            continue
         depth = o3d.t.geometry.Image(tensor(z.astype(np.float32), o3c.float32))
         Kt, Et = tensor(K), tensor(np.linalg.inv(T))
         blocks = vbg.compute_unique_block_coordinates(depth, Kt, Et, 1.0, max_depth, trunc)
@@ -66,6 +69,25 @@ def render(scene, cam_rays, T, max_depth):
     return np.where(np.isfinite(t) & (t < max_depth), t, 0)
 
 
+def close_holes(z, valid, max_px):
+    """Fill hole components of <= max_px pixels with the mean depth around them (growing window)."""
+    hole = ((z == 0) & valid).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(hole, connectivity=8)
+    small = np.isin(lab, np.nonzero(stats[:, cv2.CC_STAT_AREA] <= max_px)[0]) & (hole > 0)
+    if not small.any():
+        return z
+    zf = z.astype(np.float32)
+    filled = zf.copy()
+    for r in (1, 2, 3, 5):  # grow the window until the small holes are covered
+        k = 2 * r + 1
+        num = cv2.blur(zf, (k, k))
+        den = cv2.blur((zf > 0).astype(np.float32), (k, k))
+        avg = np.where(den > 0.3, num / np.maximum(den, 1e-6), 0)
+        todo = small & (filled == 0)
+        filled[todo] = avg[todo]
+    return filled
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("clip")
@@ -79,6 +101,16 @@ def main():
     ap.add_argument("--max-depth", type=float, default=8.0)
     ap.add_argument("--all-oaks", action="store_true")
     ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--coarse", type=float, default=0.0,
+                    help="also fuse at this voxel size (m) and use it where the fine surface has a hole: views that "
+                         "disagree by more than the fine truncation (far range) still meet the >= 2-view rule there")
+    ap.add_argument("--close", type=int, default=0, help="fill holes of at most this many px from their neighbours")
+    ap.add_argument("--min-island", type=int, default=0,
+                    help="drop surface fragments of at most this many px per view (half are >10%% off; they read as speckle)")
+    ap.add_argument("--stereo", metavar="NAME", help="also integrate dense stereo depth CLIP/stereo/NAME (scripts/run_stereo.py) "
+                    "where its sigma < --stereo-sig, --stereo-weight times; only frames that have it are processed")
+    ap.add_argument("--stereo-weight", type=int, default=3)
+    ap.add_argument("--stereo-sig", type=float, default=0.05)
     ap.add_argument("--window", type=int, default=0, help="also integrate frames i-W..i+W (needs --poses-from)")
     ap.add_argument("--poses-from", help="method dir whose npz carry world_from_base (e.g. a C run)")
     ap.add_argument("--fill", choices=("none", "all", "agreed"), default="none",
@@ -90,7 +122,9 @@ def main():
     clip = Clip(a.clip)
     src = Path(a.clip) / "out" / a.method
     tag = f"_F{a.voxel * 100:g}cm_t{a.trunc:g}_o{a.oak_weight}" + ("_allo" if a.all_oaks else "") + ("" if a.fill == "none" else f"_fill{a.fill}") + \
-        (f"_w{a.window}" if a.window else "")
+        (f"_st{a.stereo}w{a.stereo_weight}" if a.stereo else "") + \
+        (f"_w{a.window}" if a.window else "") + (f"_c{a.coarse * 100:g}" if a.coarse else "") + \
+        (f"_cl{a.close}" if a.close else "") + (f"_mi{a.min_island}" if a.min_island else "")
     dst = Path(a.clip) / "out" / (a.method + tag)
     dst.mkdir(parents=True, exist_ok=True)
     views = clip_views(clip)
@@ -117,8 +151,15 @@ def main():
                 T = r[f"oak_T_{o}"] if f"oak_T_{o}" in r else f.cams[o].base_from_optical
                 d = np.where(chair[o], 0, d) if o in chair else d
                 out.append((np.nan_to_num(d).astype(np.float32), f.cams[o].K, W @ T, a.oak_weight))
+        if a.stereo:
+            st = np.load(Path(a.clip) / "stereo" / a.stereo / f"{j:06d}.npz")
+            for (n, v), z, sg, T, ch in zip(flat, st["z"].astype(np.float32), st["sig"].astype(np.float32), r["view_T"], vchair):
+                ok = v.valid & ~ch & np.isfinite(z) & (z > 0.05) & (sg < a.stereo_sig)
+                out.append((np.where(ok, z, 0).astype(np.float32), v.K, W @ T, a.stereo_weight))
         return out
 
+    if a.stereo:
+        have = [i for i in have if (Path(a.clip) / "stereo" / a.stereo / f"{i:06d}.npz").exists()]
     for i in have[::a.every]:
         r = dict(np.load(src / f"{i:06d}.npz"))
         D = r["views"].astype(np.float32)
@@ -129,6 +170,7 @@ def main():
         # a window can carve thin near obstacles (most views miss them, poses are off by ~a voxel): never let it
         # remove what the current frame alone sees clearly nearer
         near = surface(fuse(cur, a.voxel, a.trunc, a.max_depth), a.weight_min) if a.window else None
+        coarse = surface(fuse(imgs, a.coarse, a.trunc, a.max_depth), a.weight_min) if a.coarse else None
         if a.fill == "agreed" or a.window:
             cams = []
             for (n, v), T in zip(flat, r["view_T"]):
@@ -144,6 +186,13 @@ def main():
                 zn = np.where(v.valid, render(near, rays[k], Wi @ T, a.max_depth), 0)
                 z = np.where((zn > 0) & ((z == 0) | (zn < z * 0.9)), zn, z)
                 z = np.where(agreed[k] & (D[k] > 0.05) & ((z == 0) | (D[k] < z * 0.9)), D[k], z)  # seen by 2 views
+            if coarse is not None:
+                z = np.where(z == 0, np.where(v.valid, render(coarse, rays[k], Wi @ T, a.max_depth), 0), z)
+            if a.close:
+                z = close_holes(z, v.valid, a.close)
+            if a.min_island:
+                _, lab, st, _ = cv2.connectedComponentsWithStats((z > 0).astype(np.uint8), connectivity=4)
+                z = np.where(st[:, cv2.CC_STAT_AREA][lab] <= a.min_island, 0, z)
             hole = z == 0
             if a.fill == "agreed":
                 hole &= agreed[k]

@@ -97,8 +97,10 @@ def to_base(z, pv):
     return (P @ T[:3, :3].T + T[:3, 3]).reshape(h, w, 3).astype(np.float32)
 
 
-def pgm_mask(z, P, step, edge_cm, min_d, max_d):
-    """RammsPGM_WorldPositionOffset's vertex keep test on the decimated grid."""
+def pgm_mask(z, P, step, edge_cm, min_d, max_d, edge_rel=0.0, floor_h=0.0):
+    """RammsPGM_WorldPositionOffset's vertex keep test on the decimated grid. edge_rel > 0 (not in the UI) raises the
+    limit to edge_rel x depth per grid step, so slanted surfaces far away (floor) don't tear, only real depth jumps.
+    floor_h > 0 (not in the UI): never tear between two points within floor_h of the floor (base z = 0)."""
     z, P = z[::step, ::step], P[::step, ::step]
     ok = (z >= min_d) & (z <= max_d)
     keep = ok.copy()
@@ -107,7 +109,10 @@ def pgm_mask(z, P, step, edge_cm, min_d, max_d):
         ys, yd = (slice(0, h - dy), slice(dy, h)) if dy >= 0 else (slice(-dy, h), slice(0, h + dy))
         xs, xd = (slice(0, w - dx), slice(dx, w)) if dx >= 0 else (slice(-dx, w), slice(0, w + dx))
         nz, nok = z[yd, xd], ok[yd, xd]  # neighbour of each (ys, xs) texel
-        far = np.linalg.norm(P[ys, xs] - P[yd, xd], axis=-1) > edge_cm / 100 * step
+        lim = np.maximum(edge_cm / 100, edge_rel * z[ys, xs]) * step
+        far = np.linalg.norm(P[ys, xs] - P[yd, xd], axis=-1) > lim
+        if floor_h:
+            far &= ~((np.abs(P[ys, xs, 2]) < floor_h) & (np.abs(P[yd, xd, 2]) < floor_h))
         keep[ys, xs] &= ~(nok & (nz < z[ys, xs]) & far)
     return keep
 
@@ -130,11 +135,11 @@ class PGM:
         self.fbo = self.ctx.simple_framebuffer((W, H))
         self.tris = {}
 
-    def render(self, views, cams, step, edge_cm, min_d, max_d):
+    def render(self, views, cams, step, edge_cm, min_d, max_d, edge_rel=0.0, floor_h=0.0):
         V, T, base = [], [], 0
         for z, pv, col in views:
             P = to_base(z, pv)
-            keep = pgm_mask(z, P, step, edge_cm, min_d, max_d)
+            keep = pgm_mask(z, P, step, edge_cm, min_d, max_d, edge_rel, floor_h)
             h, w = keep.shape
             if (h, w) not in self.tris:
                 self.tris[(h, w)] = grid_tris(h, w)
@@ -223,6 +228,10 @@ def main():
     ap.add_argument("--max-depth", type=float, default=8.0, help="m; RammpUI default is 3")
     ap.add_argument("--min-depth", type=float, default=0.05)
     ap.add_argument("--edge-cm", type=float, default=3.0, help="PGMMaxEdgeStretchCM (cm per grid step)")
+    ap.add_argument("--edge-rel", type=float, default=0.0,
+                    help="not in RammpUI: also allow edge_rel x depth per grid step (e.g. 0.05); stops far floors tearing")
+    ap.add_argument("--floor-h", type=float, default=0.0,
+                    help="not in RammpUI: no edge cut between two points within this many m of the floor (e.g. 0.05)")
     ap.add_argument("--decimation", type=int, default=1, help="PGMDecimation")
     ap.add_argument("--keep-chair", action="store_true", help="don't mask the wheelchair + rider (CLIP/chair_mask)")
     a = ap.parse_args()
@@ -246,7 +255,7 @@ def main():
         C = np.concatenate([c[k] for (_, c, _), k in zip(pts, keep)])
         frames_out = {f"splat_{n}": chair_outline(splat(P, C, cam), cam) for n, cam in cams.items()}
         frames_out.update({f"pgm_{n}": img for n, img in
-                           pgm.render(vd, cams, a.decimation, a.edge_cm, a.min_depth, a.max_depth).items()})
+                           pgm.render(vd, cams, a.decimation, a.edge_cm, a.min_depth, a.max_depth, a.edge_rel, a.floor_h).items()})
         frames_out["bev"] = render_bev(vd, static)
         for name, img in frames_out.items():
             label(img, f"{title}  [{name.replace('_', ' ')}]  frame {i}")

@@ -38,6 +38,7 @@ def main():
     ap.add_argument("clip")
     ap.add_argument("method")
     ap.add_argument("--every", type=int, default=4)
+    ap.add_argument("--upto", type=int, default=None, help="only frames < this (to match a partial run)")
     a = ap.parse_args()
     clip = Clip(a.clip)
     src = Path(a.clip) / "out" / a.method
@@ -49,7 +50,7 @@ def main():
     oak = {o: [] for o in OAKS}
     n_gt = 0
     frames = [i for i in sorted(int(p.stem) for p in src.glob("[0-9]*.npz"))
-              if all(clip[i].gt(n) is not None for n in views)][::a.every]
+              if all(clip[i].gt(n) is not None for n in views) and (a.upto is None or i < a.upto)][::a.every]
     for i in frames:
         f = clip[i]
         D = np.load(src / f"{i:06d}.npz")["views"].astype(np.float32)
