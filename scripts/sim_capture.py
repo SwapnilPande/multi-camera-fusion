@@ -23,7 +23,8 @@ Clip format (mcf/dataset.py) plus these sim extras:
   depth         OAK sensor depth, uint16 mm: gt + noise (sigma 1 % at 1 m, growing with z^2), edge/far/near (< 25 cm)
                 dropouts and random blob holes.
   images        JPEG q90 from linear scene colour: one exposure per clip, meta.exposure_ev = log2(0.18 / frame-0
-                median luminance) + meta.exposure_ev_offset, then ACES tonemap + sRGB (meta.tonemap). Same curve for
+                median luminance) + meta.exposure_ev_offset, capped at log2(2.0 / frame-0 99th-percentile
+                luminance) so highlights don't clip, then ACES tonemap + sRGB (meta.tonemap). Same curve for
                 every camera and cube face, so no exposure seams or per-frame flicker.
   frames.jsonl        truth: odom_from_base = true base pose (odom frame = base at frame 0), true mounts.
   frames_wobble.jsonl what the robot would report: odom_from_base = noisy wheel odometry, perturbed mounts.
@@ -502,7 +503,10 @@ def capture(level, out, frames, fisheye_gt_every, seed, overrides, persist=False
             lum = np.concatenate([luminance(c["image"])[c.get("valid", True) & np.ones(c["image"].shape[:2], bool)]
                                   for c in cams.values()])
             ev = float(np.log2(0.18 / max(np.median(lum), 1e-6)) + L["exposure"])
-            print(f"exposure: EV {ev:+.2f} (frame-0 median luminance {np.median(lum):.4g})", flush=True)
+            # highlight cap: sun/shadow outdoors puts the median in the shadows and clipped 50-70% of the sunlit pixels
+            ev = min(ev, float(np.log2(2.0 / max(np.percentile(lum, 99), 1e-6))))
+            print(f"exposure: EV {ev:+.2f} (frame-0 median luminance {np.median(lum):.4g}, "
+                  f"p99 {np.percentile(lum, 99):.4g})", flush=True)
         for c in cams.values():
             c["image"] = jpg(tonemap(c.pop("image"), ev))
             c.pop("valid", None)
