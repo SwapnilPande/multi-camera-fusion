@@ -30,6 +30,12 @@ def rig_views(fisheyes, size=(640, 400), hfov=100.0, layout=LAYOUT):
     return out
 
 
+def clip_views(clip, **kw):
+    """The one rig layout for a clip: nominal meta.json mounts, whatever frames file the clip was opened with.
+    Place views with posed(view, frame.cams[n].base_from_optical) to use that file's (perturbed/refined) mounts."""
+    return rig_views({n: clip.camera(n) for n in FISHEYES if n in clip.meta["cameras"]}, **kw)
+
+
 def posed(view, base_from_fisheye):
     """The view placed by its fisheye's (possibly refined) pose."""
     v = replace(view)

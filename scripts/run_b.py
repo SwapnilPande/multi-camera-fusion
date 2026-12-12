@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
-from mcf.views import posed, rig_views  # noqa: E402
+from mcf.views import posed, clip_views  # noqa: E402
 
 
 def frame_views(f, views, world_from_base, holdout):
@@ -56,8 +56,7 @@ def main():
                     "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
     out = Path(a.clip) / "out" / f"B_{a.model}{tags}"
     out.mkdir(parents=True, exist_ok=True)
-    f0 = clip[0]
-    views = rig_views({n: f0.cams[n] for n in FISHEYES if n in f0.cams})
+    views = clip_views(clip)
     pd = Path(__file__).with_name("predict_depth.py")
     for i in range(0, len(clip), a.every):
         if (out / f"{i:06d}.npz").exists():

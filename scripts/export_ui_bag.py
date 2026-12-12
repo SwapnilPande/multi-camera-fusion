@@ -20,7 +20,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcf.camera import Pinhole, se3, upright_frame  # noqa: E402
 from mcf.dataset import FISHEYES, Clip  # noqa: E402
-from mcf.views import posed, rig_views  # noqa: E402
+from mcf.views import posed, clip_views  # noqa: E402
 
 
 def export_cam(fisheye, hfov, size, pitch=15.0):
@@ -89,8 +89,7 @@ def main():
     clip = Clip(a.clip)
     src = Path(a.clip) / "out" / a.method
     frames = sorted(int(p.stem) for p in src.glob("[0-9]*.npz"))
-    f0 = clip[frames[0]]
-    views = rig_views({n: f0.cams[n] for n in FISHEYES if n in f0.cams})
+    views = clip_views(clip)
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
     w, h = map(int, a.size.split("x"))
 

@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcf.align import Item, _bilinear, _project, _sample  # noqa: E402
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
 from mcf.metrics import depth_errors, mean_metrics, score_points  # noqa: E402
-from mcf.views import depth_to_points, posed, rig_views  # noqa: E402
+from mcf.views import depth_to_points, posed, clip_views  # noqa: E402
 
 
 def view_gt(v, gt_range):
@@ -69,8 +69,7 @@ def main():
     clip = Clip(a.clip)
     src = Path(a.clip) / ("pred" if a.raw else "out") / a.method
     frames = sorted(int(p.stem) for p in src.glob("[0-9]*.npz"))[::a.every]
-    f0 = clip[frames[0]]
-    views = rig_views({n: f0.cams[n] for n in FISHEYES if n in f0.cams})
+    views = clip_views(clip)
     flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
     md = Path(a.clip) / "chair_mask"
     chair = {} if a.no_mask_chair or not md.is_dir() else {

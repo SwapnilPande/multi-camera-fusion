@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcf.align import Item, apply_scales, fit_floor, solve_scales  # noqa: E402
 from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
 from mcf.register import register  # noqa: E402
-from mcf.views import depth_to_points, posed, rig_views  # noqa: E402
+from mcf.views import depth_to_points, posed, clip_views  # noqa: E402
 
 
 def load_frame(clip, i, pred_dir, views, fisheye_T, frames_file_cams=None):
@@ -136,7 +136,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     oak_names = [o for o in OAKS if o not in a.holdout]
     f0 = clip[frames[0]]
-    views = rig_views({n: f0.cams[n] for n in FISHEYES if n in f0.cams})
+    views = clip_views(clip)
 
     floor = clip_floor(clip, frames[::max(1, len(frames) // 30)], oak_names)
     print("floor:", None if floor is None else (floor[0].round(3), round(float(floor[1]), 3)))
