@@ -130,12 +130,12 @@ def load_mapanything():
     return MapAnything.from_pretrained("facebook/map-anything").to(DEV).eval()
 
 
-def mapanything(model, rgbs, K, world_from_cam, known, sensor):
+def mapanything(model, rgbs, K, world_from_cam, known, sensor, long=518, minibatch=4):
     from uniception.models.encoders.image_normalizations import IMAGE_NORMALIZATION_DICT
     norm = IMAGE_NORMALIZATION_DICT["dinov2"]
     N, H, W = len(rgbs), *rgbs[0].shape[:2]
-    # resize (no crop) to long side 518, short side a multiple of 14
-    w, h = (518, round(518 * H / W / 14) * 14) if W >= H else (round(518 * W / H / 14) * 14, 518)
+    # resize (no crop) to long side `long` (a multiple of 14), short side a multiple of 14
+    w, h = (long, round(long * H / W / 14) * 14) if W >= H else (round(long * W / H / 14) * 14, long)
     # view 0 is the pose reference for MapAnything: put a view with a known pose first
     ref = int(np.argmax(known)) if world_from_cam is not None and known.any() else 0
     order = [ref] + [i for i in range(N) if i != ref]
@@ -154,7 +154,7 @@ def mapanything(model, rgbs, K, world_from_cam, known, sensor):
         if "camera_poses" in v or "depth_z" in v:
             v["is_metric_scale"] = torch.tensor([True])
         views.append(v)
-    preds = model.infer(views, memory_efficient_inference=True, apply_mask=False, mask_edges=False)
+    preds = model.infer(views, memory_efficient_inference=True, minibatch_size=minibatch, apply_mask=False, mask_edges=False)
     res, c2w = [None] * N, np.zeros((N, 4, 4))
     for i, p in zip(order, preds):
         res[i] = (resize(p["depth_z"][0, ..., 0].float().cpu().numpy(), W, H), resize(p["conf"][0].float().cpu().numpy(), W, H))

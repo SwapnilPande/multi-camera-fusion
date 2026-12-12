@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Approach BM: approach B (one MapAnything call per frame over all fisheye views + both OAKs, known intrinsics and
+fisheye poses, OAK sensor depth) plus sparse metric depth for the fisheye views from feature matches
+(CLIP/matches/matches.npz, scripts/match_clip.py):
+  tri  cross-camera / cross-frame matches between fisheye views, triangulated with the recorded mounts + odometry
+  oak  fisheye<->OAK matches: OAK sensor depth at the OAK pixel, moved onto the fisheye view's ray
+Each sparse point is written as `sensor_depth` (2x2 splat, survives the model's nearest resize) into its view.
+
+  envs/mapanything/bin/python scripts/run_bm.py CLIP [--sparse tri,oak] [--oak-pose free|given] [--past N]
+      [--perturbed] [--holdout scene_camera] [--past-layout 0,1,2] [--long 518]
+
+Loads the model once. Writes CLIP/out/BM_mapanything[_tags]/<i>.npz (`views`, `view_T`, `oak_T_<oak>`) and
+summary.json (seconds / peak VRAM per frame, sparse point counts).
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run_b import frame_views  # noqa: E402
+
+from mcf.dataset import FISHEYES, Clip  # noqa: E402
+from mcf.views import clip_views, posed  # noqa: E402
+
+
+def unit_rays(K, uv):
+    r = np.stack([(uv[:, 0] - K[0, 2]) / K[0, 0], (uv[:, 1] - K[1, 2]) / K[1, 1], np.ones(len(uv))], 1)
+    return r  # z = 1: a point at z-depth d is C + R @ r * d
+
+
+def triangulate(Ca, Ra, ra, Cb, Rb, rb):
+    """Midpoint of two rays (z=1 directions in each camera). Returns z-depths in a, b and the gap (m)."""
+    da, db = ra @ Ra.T, rb @ Rb.T  # world directions
+    w = Ca - Cb
+    aa, bb, ab = (da * da).sum(1), (db * db).sum(1), (da * db).sum(1)
+    aw, bw = (da * w).sum(1), (db * w).sum(1)
+    den = aa * bb - ab * ab
+    za = (ab * bw - bb * aw) / np.maximum(den, 1e-12)
+    zb = (aa * bw - ab * aw) / np.maximum(den, 1e-12)
+    gap = np.linalg.norm((Ca + da * za[:, None]) - (Cb + db * zb[:, None]), axis=1)
+    cosang = ab / np.sqrt(aa * bb)
+    return za, zb, gap, np.degrees(np.arccos(np.clip(cosang, -1, 1)))
+
+
+class Sparse:
+    """Sparse metric z-depth points on the fisheye views from the clip's matches: arrays f, c, u, v, z, src
+    (src 0 = triangulated, 1 = OAK depth transfer)."""
+
+    def __init__(self, clip, flat, kinds, holdout, oak_T=None, min_conf=0.5, min_angle=2.0, max_gap=0.03, max_z=8.0,
+                 temporal=True):
+        z = np.load(Path(clip.root) / "matches" / "matches.npz")
+        names = list(z["cams"])
+        V = len(flat)
+        assert names[:V] == [v.name for _, v in flat], "matches.npz view order differs from the rig layout"
+        keep = (z["conf"] >= min_conf) & (temporal | (z["fa"] == z["fb"]))
+        fa, ca, fb, cb, uva, uvb = (z[k][keep] for k in ("fa", "ca", "fb", "cb", "uva", "uvb"))
+        rows = []
+        pose = {}  # (frame, cam index) -> odom_from_cam
+
+        def T(f, c):
+            if (f, c) not in pose:
+                fr = clip[f]
+                if c < V:
+                    n, v = flat[c]
+                    Tc = posed(v, fr.cams[n].base_from_optical).base_from_optical
+                else:
+                    o = names[c]
+                    Tc = oak_T[f][o] if oak_T and (f, o) in oak_T else fr.cams[o].base_from_optical
+                pose[f, c] = odom(clip, f) @ Tc
+            return pose[f, c]
+
+        f0 = clip[int(fa.min())]
+        Ks = [v.K for _, v in flat] + [f0.cams[n].K if n in f0.cams else None for n in names[V:]]
+        fish = np.array([FISHEYES.index(n) for n, _ in flat])
+        if "tri" in kinds:  # fe-fe same frame (different fisheyes) and temporal view-view
+            m = (ca < V) & (cb < V) & ~((fa == fb) & (fish[np.minimum(ca, V - 1)] == fish[np.minimum(cb, V - 1)]))
+            for key, s in groups(m, fa, ca, fb, cb):
+                Ta, Tb = T(key[0], key[1]), T(key[2], key[3])
+                ra, rb = unit_rays(Ks[key[1]], uva[s]), unit_rays(Ks[key[3]], uvb[s])
+                za, zb, gap, ang = triangulate(Ta[:3, 3], Ta[:3, :3], ra, Tb[:3, 3], Tb[:3, :3], rb)
+                ok = (ang > min_angle) & (za > 0.2) & (zb > 0.2) & (za < max_z) & (zb < max_z) & (gap < max_gap)
+                rows += [(key[0], key[1], uva[s][ok], za[ok], 0), (key[2], key[3], uvb[s][ok], zb[ok], 0)]
+        if "oak" in kinds:  # OAK pixel x sensor depth, onto the matched view pixel's ray
+            oak_c = [c for c in range(V, len(names)) if names[c] not in holdout]
+            for a_is_oak in (True, False):
+                co, cf = (ca, cb) if a_is_oak else (cb, ca)
+                fo, ff = (fa, fb) if a_is_oak else (fb, fa)
+                uo, uf = (uva, uvb) if a_is_oak else (uvb, uva)
+                m = np.isin(co, oak_c) & (cf < V)
+                for key, s in groups(m, fo, co, ff, cf):
+                    D = clip[key[0]].depth(names[key[1]])
+                    if D is None:
+                        continue
+                    d = robust_depth(D, uo[s])
+                    ok = d > 0
+                    To, Tf = T(key[0], key[1]), T(key[2], key[3])
+                    P = (unit_rays(Ks[key[1]], uo[s][ok]) * d[ok, None]) @ To[:3, :3].T + To[:3, 3]
+                    q = (P - Tf[:3, 3]) @ Tf[:3, :3]  # in the fisheye view's optical frame
+                    rf = unit_rays(Ks[key[3]], uf[s][ok])
+                    zf = (rf * q).sum(1) / (rf * rf).sum(1)  # closest point on the view ray
+                    off = np.linalg.norm(q - rf * zf[:, None], axis=1)
+                    good = (zf > 0.2) & (zf < max_z) & (off < 0.03 + 0.05 * zf)
+                    rows.append((key[2], key[3], uf[s][ok][good], zf[good], 1))
+        rows = [r for r in rows if len(r[3])]
+        cat = lambda x: np.concatenate(x) if x else np.zeros(0)  # noqa: E731
+        self.f = cat([np.full(len(r[3]), r[0]) for r in rows]).astype(int)
+        self.c = cat([np.full(len(r[3]), r[1]) for r in rows]).astype(int)
+        uv = np.concatenate([r[2] for r in rows]) if rows else np.zeros((0, 2))
+        self.u, self.v = uv[:, 0], uv[:, 1]
+        self.z = cat([r[3] for r in rows])
+        self.src = cat([np.full(len(r[3]), r[4]) for r in rows]).astype(int)
+
+    @classmethod
+    def from_t(cls, path):
+        """Approach T's sparse points (CLIP/sparse/T<tags>.npz: k = index into its frames, c, u, v, z, src)."""
+        z = np.load(path)
+        self = cls.__new__(cls)
+        self.f = z["frames"][z["k"].astype(int)]
+        self.c, self.u, self.v, self.z = z["c"].astype(int), z["u"], z["v"], z["z"]
+        self.src = (z["src"] == 1).astype(int)  # T: 0 cross / 1 oak / 2 temporal
+        return self
+
+    def counts(self):
+        return {"tri": int((self.src == 0).sum()), "oak": int((self.src == 1).sum())}
+
+    def gate(self, f, c, ref, tol):
+        """Drop frame f / view c points whose depth is off the reference (H,W) depth by more than tol in |log|."""
+        s = np.nonzero((self.f == f) & (self.c == c))[0]
+        u = np.clip(np.round(self.u[s]).astype(int), 0, ref.shape[1] - 1)
+        v = np.clip(np.round(self.v[s]).astype(int), 0, ref.shape[0] - 1)
+        r = ref[v, u]
+        bad = s[~((r > 0) & (np.abs(np.log(self.z[s] / np.maximum(r, 1e-6))) < tol))]
+        self.select(np.isin(np.arange(len(self.z)), bad, invert=True))
+        return len(s) - len(bad)
+
+    def select(self, keep):
+        for k in ("f", "c", "u", "v", "z", "src"):
+            setattr(self, k, getattr(self, k)[keep])
+
+    def depth(self, f, c, H, W, spread=0.1):
+        """(H,W) z-depth, 0 = none: 2x2 splat, log-mean of the points on a pixel, dropped if they disagree."""
+        s = (self.f == f) & (self.c == c)
+        out, cnt = np.zeros((H, W)), np.zeros((H, W))
+        lo, hi = np.full((H, W), np.inf), np.full((H, W), -np.inf)
+        lz = np.log(self.z[s])
+        for dy in (0, 1):
+            for dx in (0, 1):
+                u = np.clip(np.floor(self.u[s]).astype(int) + dx, 0, W - 1)
+                v = np.clip(np.floor(self.v[s]).astype(int) + dy, 0, H - 1)
+                np.add.at(out, (v, u), lz)
+                np.add.at(cnt, (v, u), 1)
+                np.minimum.at(lo, (v, u), lz)
+                np.maximum.at(hi, (v, u), lz)
+        ok = (cnt > 0) & (hi - lo < spread)
+        return np.where(ok, np.exp(out / np.maximum(cnt, 1)), 0).astype(np.float32)
+
+
+def odom(clip, i):
+    """odom_from_base as the robot reports it (sim clips carry a noisy copy)."""
+    r = clip.records[i]
+    return np.array(r.get("odom_noisy") or r["odom_from_base"])
+
+
+def groups(m, *cols):
+    """(key tuple, index array) per distinct key among rows where m."""
+    idx = np.nonzero(m)[0]
+    keys, inv = np.unique(np.stack([c[idx] for c in cols], 1), axis=0, return_inverse=True)
+    order = np.argsort(inv.ravel(), kind="stable")
+    for g, part in enumerate(np.split(idx[order], np.cumsum(np.bincount(inv.ravel(), minlength=len(keys)))[:-1])):
+        yield tuple(int(x) for x in keys[g]), part
+
+
+def robust_depth(D, uv, rel=0.05):
+    """Sensor depth at pixels, 0 where the 3x3 neighbourhood is invalid or spans an edge."""
+    H, W = D.shape
+    u = np.clip(np.round(uv[:, 0]).astype(int), 1, W - 2)
+    v = np.clip(np.round(uv[:, 1]).astype(int), 1, H - 2)
+    nb = np.stack([D[v + dy, u + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)], 1)
+    lo, hi = nb.min(1), nb.max(1)
+    return np.where((lo > 0.1) & (hi < lo * (1 + rel)), np.median(nb, 1), 0.0)
+
+
+def infer(model, items, sd, free_oak, a):
+    """One MapAnything call. Returns [(depth, conf)], world_from_cam_pred | None, seconds, peak GB."""
+    import predict_depth as PD
+    import torch
+    known = np.array([not (x[5] and free_oak) for x, _, _ in items])
+    rgbs = [cv2.cvtColor(x[1], cv2.COLOR_BGR2RGB) for x, _, _ in items]
+    torch.cuda.reset_peak_memory_stats()
+    torch.cuda.synchronize()
+    t0 = time.time()
+    with torch.inference_mode():
+        res, c2w = PD.mapanything(model, rgbs, np.stack([x[2] for x, _, _ in items]),
+                                  np.stack([x[3] for x, _, _ in items]), known, sd, a.long, a.minibatch)
+    torch.cuda.synchronize()
+    return res, c2w, time.time() - t0, torch.cuda.max_memory_allocated() / 2**30
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("clip")
+    ap.add_argument("--sparse", default="tri,oak", help="comma list of tri, oak; 'none' = plain B")
+    ap.add_argument("--t-sparse", default=None, help="use approach T's sparse points (CLIP/sparse/T<tags>.npz) instead")
+    ap.add_argument("--gate", type=float, default=0.0,
+                    help="two passes: drop sparse points off the no-sparse pass by more than this |log| (0 = off)")
+    ap.add_argument("--poses-from", default=None, help="method under CLIP/out whose view_T / oak_T_* are the given poses")
+    ap.add_argument("--oak-pose", choices=["free", "given"], default="given")
+    ap.add_argument("--past", type=int, default=0, help="also feed the fisheye views of N earlier frames")
+    ap.add_argument("--stride", type=int, default=2, help="frame gap between past frames")
+    ap.add_argument("--past-layout", default="0,1,2", help="view indices (mcf.views.LAYOUT) used for past frames")
+    ap.add_argument("--long", type=int, default=518, help="model input long side (multiple of 14)")
+    ap.add_argument("--minibatch", type=int, default=4)
+    ap.add_argument("--holdout", action="append", default=[], help="OAK whose depth is not fed in (for scoring)")
+    ap.add_argument("--perturbed", action="store_true")
+    ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--frames", default=None, help="slice a:b:c")
+    a = ap.parse_args()
+    kinds = [] if a.sparse == "none" or a.t_sparse else a.sparse.split(",")
+    clip = Clip(a.clip, "frames_wobble.jsonl" if a.perturbed else "frames.jsonl")
+    play = [int(x) for x in a.past_layout.split(",")]
+    src = "T" if a.t_sparse else ("+".join(kinds) if kinds else "nosparse")
+    tags = "".join(["_" + src, f"_g{a.gate:g}" if a.gate else "", f"_oak{a.oak_pose}",
+                    f"_past{a.past}" if a.past else "", "" if a.long == 518 else f"_L{a.long}",
+                    f"_P{a.poses_from.split('_')[0]}" if a.poses_from else "", "_pert" if a.perturbed else "",
+                    "".join(f"_no-{h.split('_')[0]}" for h in a.holdout)])
+    out = Path(a.clip) / "out" / f"BM_mapanything{tags}"
+    out.mkdir(parents=True, exist_ok=True)
+    views = clip_views(clip)
+    flat = [(n, v) for n in FISHEYES if n in views for v in views[n]]
+    nv, V = len(views[flat[0][0]]), len(flat)
+    sp = Sparse.from_t(a.t_sparse) if a.t_sparse else Sparse(clip, flat, kinds, a.holdout) if kinds else None
+    if sp:
+        print(f"sparse points: {sp.counts()}", flush=True)
+    pose_src = Path(a.clip) / "out" / a.poses_from if a.poses_from else None
+
+    def views_of(j, world_from_base, holdout):
+        """frame_views of frame j, with the poses of --poses-from if given."""
+        xs = frame_views(clip[j], views, world_from_base, holdout)
+        if pose_src is None:
+            return xs
+        r = np.load(pose_src / f"{j:06d}.npz")
+        return [(x[0], x[1], x[2], world_from_base @ (r["view_T"][k] if k < V else r.get(f"oak_T_{x[0]}", x[3])),
+                 x[4], x[5]) if (k < V or f"oak_T_{x[0]}" in r) else x for k, x in enumerate(xs)]
+
+    import predict_depth as PD
+    model = PD.load_mapanything()
+    frames = range(len(clip))[slice(*[int(x) if x else None for x in a.frames.split(":")])] if a.frames else range(len(clip))
+    summ = json.loads((out / "summary.json").read_text()) if (out / "summary.json").exists() else {"frames": {}}
+    for i in list(frames)[::a.every]:
+        if (out / f"{i:06d}.npz").exists():
+            continue
+        world = np.linalg.inv(odom(clip, i))  # world = this frame's base_link
+        cur = views_of(i, np.eye(4), a.holdout)
+        items = [(x, i, k) for k, x in enumerate(cur)]  # (item, frame, index in frame_views)
+        for p in range(1, a.past + 1):
+            j = i - p * a.stride
+            if j < 0:
+                break
+            items += [(x, j, k) for k, x in enumerate(views_of(j, world @ odom(clip, j), ["all"]))
+                      if not x[5] and k % nv in play]
+        H, W = cur[0][1].shape[:2]
+        zero = np.zeros((H, W), np.float32)
+        oak_sd = [(zero if x[4] is None else x[4]) if x[5] else zero for x, _, _ in items]
+        dt = vram = 0.0
+        kept = None
+        if sp is not None and a.gate:
+            res, _, t, g = infer(model, items, np.stack(oak_sd), a.oak_pose == "free", a)
+            dt, vram = dt + t, max(vram, g)
+            kept = sum(sp.gate(fr, k, d, a.gate) for (x, fr, k), (d, _) in zip(items, res) if not x[5])
+        sd = np.stack([sp.depth(fr, k, H, W) if (sp is not None and not x[5]) else s
+                       for (x, fr, k), s in zip(items, oak_sd)])
+        res, c2w, t, g = infer(model, items, sd, a.oak_pose == "free", a)
+        dt, vram = dt + t, max(vram, g)
+        depth = np.zeros((V, H, W), np.float16)
+        oak_T = {}
+        for q, ((x, fr, k), (d, _)) in enumerate(zip(items, res)):
+            if fr != i:
+                continue
+            if x[5]:
+                oak_T[f"oak_T_{x[0]}"] = c2w[q] if (a.oak_pose == "free" and c2w is not None) else x[3]
+            else:
+                depth[k] = np.nan_to_num(d, nan=0, posinf=0, neginf=0)
+        np.savez_compressed(out / f"{i:06d}.npz", views=depth, view_T=np.stack([x[3] for x in cur[:V]]), **oak_T)
+        nsp = int(sum((sd[q] > 0).sum() for q, (x, _, _) in enumerate(items) if not x[5]) / 4)
+        summ["frames"][str(i)] = {"images": len(items), "s": round(dt, 2), "vram_gb": round(vram, 2), "sparse_px": nsp,
+                                  "gate_kept": kept}
+        print(f"frame {i}: {len(items)} images, {nsp} sparse px/4 (gate kept {kept}), {dt:.1f} s, {vram:.1f} GB",
+              flush=True)
+    fr = summ["frames"].values()
+    summ.update(sparse=sp.counts() if sp else {}, s_per_frame=float(np.median([x["s"] for x in fr])),
+                vram_gb=float(max(x["vram_gb"] for x in fr)), args=vars(a))
+    (out / "summary.json").write_text(json.dumps(summ, indent=1))
+
+
+if __name__ == "__main__":
+    main()
