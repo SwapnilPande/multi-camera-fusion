@@ -8,6 +8,11 @@
   base         world_from_base translation (cm) / rotation (deg) error, relative to frame 0, when the truth is known:
                gt_world_from_base (synth_clip --odom-scale/--odom-drift, sim clips) or, on older sim clips,
                frames.jsonl odom_from_base; `odom` = the odometry the robot reports (frames_wobble.jsonl)
+  mounts       fisheye extrinsics (base_from_optical) vs frames.jsonl, gauge-free: the best common rigid transform G
+               (rotation = chordal mean of R_true R_est^T, then t = mean(t_true - R_G t_est)) is removed, then per
+               fisheye the rotation angle (deg) and translation norm (cm) of inv(T_true) @ G @ T_est, and their means.
+               A method's mounts come from view_T of its first frame (view k of a fisheye @ inv(optical_from_view),
+               clip_views layout); `recorded` = frames_wobble.jsonl
 """
 
 import argparse
@@ -19,8 +24,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mcf.dataset import OAKS, Clip  # noqa: E402
-from mcf.views import depth_to_points  # noqa: E402
+from mcf.dataset import FISHEYES, OAKS, Clip  # noqa: E402
+from mcf.views import clip_views, depth_to_points  # noqa: E402
 
 
 def rot_deg(R):
@@ -32,6 +37,20 @@ def oak_errors(true_cam, T, z):
     Q = (P - true_cam.base_from_optical[:3, 3]) @ true_cam.base_from_optical[:3, :3]  # optical frame
     Pt = Q @ T[:3, :3].T + T[:3, 3]
     return rot_deg(T[:3, :3] @ true_cam.base_from_optical[:3, :3].T), float(np.median(np.linalg.norm(Pt - P, axis=1)) * 100)
+
+
+def mount_errors(true, est):
+    """{name: 4x4} true / estimated base_from_optical -> gauge-free per-fisheye errors (see module doc)."""
+    names = [n for n in true if n in est]
+    U, _, Vt = np.linalg.svd(sum(true[n][:3, :3] @ est[n][:3, :3].T for n in names))
+    RG = U @ np.diag([1, 1, np.linalg.det(U @ Vt)]) @ Vt
+    tG = np.mean([true[n][:3, 3] - RG @ est[n][:3, 3] for n in names], 0)
+    G = np.eye(4)
+    G[:3, :3], G[:3, 3] = RG, tG
+    E = {n: np.linalg.inv(true[n]) @ G @ est[n] for n in names}
+    out = {n: {"rot_deg": rot_deg(e[:3, :3]), "trans_cm": float(np.linalg.norm(e[:3, 3]) * 100)} for n, e in E.items()}
+    out["mean"] = {k: float(np.mean([out[n][k] for n in names])) for k in ("rot_deg", "trans_cm")}
+    return out
 
 
 def main():
@@ -78,6 +97,21 @@ def main():
             sj = src / "summary.json"
             if sj.exists():
                 r["base"]["odom_scale"] = json.loads(sj.read_text())["odom_scale"]
+        fes = [n for n in FISHEYES if n in true.meta["cameras"]]
+        if fes and m != "odom":
+            T_true = {n: true[frames[0]].cams[n].base_from_optical for n in fes}
+            if m == "recorded":
+                T_est = {n: pert[frames[0]].cams[n].base_from_optical for n in fes}
+            else:
+                z = np.load(src / f"{frames[0]:06d}.npz")
+                views = clip_views(true)
+                T_est, k = {}, 0
+                for n in fes:
+                    T_est[n] = z["view_T"][k] @ np.linalg.inv(views[n][0].optical_from_view) if "view_T" in z else None
+                    k += len(views[n])
+                T_est = {n: T for n, T in T_est.items() if T is not None}
+            if T_est:
+                r["mounts"] = mount_errors(T_true, T_est)
         res[m] = r
     print(json.dumps(res, indent=1))
 
