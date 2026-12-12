@@ -296,8 +296,11 @@ def main():
 
     gate = calib_gate(st, ref, pb) if a.calib else None
     if gate is not None and not gate["accepted"]:
+        gate["proposed"] = {n: {"rot_deg": round(rot_deg(st.fe[j, :3, :3] @ ref.fe[j, :3, :3].T), 2),
+                                "trans_cm": ((st.fe[j, :3, 3] - ref.fe[j, :3, 3]) * 100).round(1).tolist()}
+                            for j, n in enumerate(fes)}
         st.fe = ref.fe.copy()
-        print("calib gate REJECTED, recorded mounts kept:", gate["why"])
+        print("calib gate REJECTED, recorded mounts kept:", gate["why"], "proposed:", gate["proposed"])
     elif gate is not None:
         print("calib gate accepted:", {k: v for k, v in gate.items() if k != "why"})
     tags = "".join(["_pert" if a.perturbed else "", "_calib" if a.calib else "", "_nomatch" if a.no_matches else "", "_noov" if not a.overlaps_per_frame else "", "_noepi" if not a.max_epi else "", "_noinit" if a.no_init else "",

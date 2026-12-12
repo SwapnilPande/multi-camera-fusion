@@ -75,6 +75,12 @@ but carve thin near obstacles (chair legs) unless guarded — not the default. E
   OAK, front_left 7.3 -> 1.4 deg, front_right 2.0 -> 1.4, side_left 3.3 -> 0.8. The recorded front_left mount is ~6 deg
   off; focal lengths are 0-2% off the generic camera_info. Pair rows alone are degenerate (rotation vs principal point:
   6-26 deg ray swings on real, 0.6-2.5 deg on sim) - the cross-frame and OAK rows are what pin it.
+- [x] **Real T on the self-calibrated clip** (scene OAK held out): abs_rel 0.169 -> **0.118**, within 5% 30% -> 41%,
+  within 25% 77% -> 89%, seam 0.071 -> 0.048; FoundationStereo coverage 15% -> ~45% (sim 53%).
+- [ ] **Rig offset vs base_link / odometry scale:** the C calib stage (gate still rejects) proposes the same shift for
+  all six fisheyes (+1..9 cm x, -3..9 cm y, 0..-4 cm z) with odom scale 0.90; the gen_1_5 base_link -> arm_mount is
+  fitted, not measured, and the fisheyes hang off it. Moves the whole scene vs the chair outline, not its consistency.
+  front_right's floor still sits ~8 cm low after self-calibration (mostly leg in view; check).
 - [ ] **Real fisheye calibration** was the bottleneck (before self-calibration): per-fisheye floor height at 0.8-2.5 m spans +1.6 to -8 cm
   (front_right lowest), FoundationStereo keeps 15% of pixels vs 53% in sim (rectification off), and all six
   fisheyes publish the same generic camera_info (no per-camera intrinsics anywhere). Next: floor-plane rows in C,
