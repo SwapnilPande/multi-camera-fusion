@@ -34,6 +34,11 @@ abs_rel vs GT on the fisheye views / fraction within 5% | seam mismatch between 
 | C two-stage | 0.090 / 0.61, seam 0.036, OAK 0.151 | 0.073 / 0.68, seam 0.031, OAK 0.114 |
 | **T + C calib** | **0.065 / 0.74**, seam 0.025, OAK 0.161 | **0.062 / 0.73**, seam 0.020, OAK 0.127 |
 | BM + C calib | 0.071 / 0.59, OAK 0.137 | 0.068 / 0.59, seam 0.031, **OAK 0.097** |
+| **T (Depth Pro 2) + C calib** | **0.043 / 0.89**, seam 0.011, OAK 0.134* | **0.035 / 0.87**, seam 0.010, **OAK 0.088** |
+
+\* rig points beyond 8 m dropped before the OAK render (DA3 never predicts past 8.5 m, so its numbers are
+unchanged). Uncapped 0.393: Depth Pro 2 keeps real far depth (sky, windows; up to 1000 m), and the sparse splat lets
+those background points leak through gaps in the foreground.
 
 C calib recovers the fisheye mounts to 0.06° / 0.4 cm (recorded: 1.03° / 2.4 cm). T with C's mounts (0.065) is at
 its true-mount ceiling (0.063): calibration is solved, the remaining error is mono depth *shape* between anchors.
@@ -48,6 +53,22 @@ Outdoors (sim_outdoor) is weaker: C 0.20 vs A 0.25; the OAKs see sky / > 6 m, to
 - `scripts/pointcloud.py` (PLY + splat), `scripts/export_ui_bag.py` (bag for RammpUI).
 
 ## Ideas / next steps
+
+Done 2026-12-28 — **Depth Pro 2** ([apple-aiml-research/ml-depth-pro-2](https://github.com/apple-aiml-research/ml-depth-pro-2),
+H+, `scripts/predict_dp2.py`) as the mono model in place of DA3. Each rig view runs as a 100-frame video (buffered
+`infer_video`, window 16 / overlap 4) with the known focal length. Ran on abra (Jetson Orin) in ~16 min per clip,
+7.3 GB peak. Same matches, mounts (C_da3) and stereo, only the mono model swapped:
+- Raw, it is worse than DA3 (sim_indoor abs_rel 0.49 vs 0.26). The steep views (3-4 per fisheye) read 1.4-3.7x too far.
+  The shape is better, though, and T's per-view correction removes the scale error.
+- sim_indoor: T 0.065 -> **0.043** abs_rel, within 5% 0.74 -> **0.89**, 83.2% -> **94.9%** of GT pixels within 10%;
+  stereo direct **96.0%** / 4.0% outliers (DA3 90.6% / 9.4%); stereo fused + fill agreed 0.041 -> 0.037, coverage
+  93.7%, outliers 6.3% -> 4.6%. Fused held-out OAK abs_rel 0.094 -> 0.109 (d05 0.845 -> 0.862): the far tail again.
+- sim_indoor2: T 0.062 / 0.73 / OAK 0.127 -> **0.035 / 0.87 / 0.088** (no cap needed); stereo direct 0.047 / 0.86 /
+  0.110 -> **0.034 / 0.92 / 0.082**, 96.3% within 10%; stereo fused + fill agreed OAK **0.064**, 90.5% at 94.6% coverage.
+- Real slamsplat2 (self-calibrated, scene OAK held out; abs_rel / d1 / d05): T 0.118 / 0.889 / 0.408 ->
+  **0.113 / 0.919 / 0.469** (seam 0.048 -> 0.029); stereo direct 0.124 -> 0.117; T fused 0.094 / 0.939 / 0.469 ->
+  **0.092 / 0.948 / 0.499**; stereo fused 0.096 / 0.928 / 0.502 -> **0.094 / 0.932 / 0.524**.
+- Open: cap or down-weight far predictions in T and fusion, rather than in the metric; `--single` (per-image) ablation.
 
 Done 2026-12-12 — **TSDF fusion** (`scripts/run_fuse.py`): all views + OAK depth into one volume, keep only surface seen by
 >= 2 views, render back into the views. On T+C: views abs_rel 0.065 -> 0.052 (sim_indoor) / 0.062 -> 0.058 (sim_indoor2),
