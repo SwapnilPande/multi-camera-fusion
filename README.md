@@ -68,6 +68,10 @@ H+, `scripts/predict_dp2.py`) as the mono model in place of DA3. Each rig view r
 - Real slamsplat2 (self-calibrated, scene OAK held out; abs_rel / d1 / d05): T 0.118 / 0.889 / 0.408 ->
   **0.113 / 0.919 / 0.469** (seam 0.048 -> 0.029); stereo direct 0.124 -> 0.117; T fused 0.094 / 0.939 / 0.469 ->
   **0.092 / 0.948 / 0.499**; stereo fused 0.096 / 0.928 / 0.502 -> **0.094 / 0.932 / 0.524**.
+- Cost on abra (Jetson AGX Orin, MAXN, PyTorch, 640x400 views; ms per image / peak GPU memory incl. weights): DA3
+  metric-large 103 / 2.2 GB (runs at 504x322); Depth Pro 2 per image H+ 213 / 5.5 GB, L 114 / 2.1 GB, B 45 / 0.7 GB,
+  S 38 / 0.3 GB; video mode (16 / 4) H+ 274 / 6.9 GB, L 158 / 3.1 GB, B 61 / 1.5 GB, S 30 / 0.7 GB. Only H+ video is
+  scored for accuracy so far.
 - Open: cap or down-weight far predictions in T and fusion, rather than in the metric; `--single` (per-image) ablation.
 
 Done 2026-12-12 — **TSDF fusion** (`scripts/run_fuse.py`): all views + OAK depth into one volume, keep only surface seen by
