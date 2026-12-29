@@ -5,7 +5,7 @@ Consistent, metric, 360° depth around the RAMMP wheelchair from its 6 Kannala-B
 odometry and IMU, for the RammpUI 3D world. Offline and quality first for now (not Jetson-bound).
 End goal: a real robot bag (snorlax) rendered in the latest RammpUI.
 
-How it works today: monocular depth (DA3) per pinhole view cut from the fisheyes (`mcf/views.py`: 5 views x 6
+How it works today: monocular depth (Depth Pro 2 H+) per pinhole view cut from the fisheyes (`mcf/views.py`: 5 views x 6
 fisheyes, 640x400), corrected per view to metric points from **feature matching**: fisheye<->fisheye stereo in
 the same frame, the same views across frames (temporal), and fisheye<->OAK matches that lift OAK sensor depth onto
 fisheye pixels. A bundle adjustment calibrates the fisheye mounts and OAK wobble from the same matches.
@@ -57,7 +57,7 @@ Outdoors (sim_outdoor) is weaker: C 0.20 vs A 0.25; the OAKs see sky / > 6 m, to
 Done 2026-12-28 — **Depth Pro 2** ([apple-aiml-research/ml-depth-pro-2](https://github.com/apple-aiml-research/ml-depth-pro-2),
 H+, `scripts/predict_dp2.py`) as the mono model in place of DA3. Each rig view runs as a 100-frame video (buffered
 `infer_video`, window 16 / overlap 4) with the known focal length. Ran on abra (Jetson Orin) in ~16 min per clip,
-7.3 GB peak. Same matches, mounts (C_da3) and stereo, only the mono model swapped:
+7.3 GB peak. Same matches, mounts (C_da3) and stereo, only the mono model swapped (DA3 then dropped entirely, below):
 - Raw, it is worse than DA3 (sim_indoor abs_rel 0.49 vs 0.26). The steep views (3-4 per fisheye) read 1.4-3.7x too far.
   The shape is better, though, and T's per-view correction removes the scale error.
 - sim_indoor: T 0.065 -> **0.043** abs_rel, within 5% 0.74 -> **0.89**, 83.2% -> **94.9%** of GT pixels within 10%;
@@ -72,6 +72,13 @@ H+, `scripts/predict_dp2.py`) as the mono model in place of DA3. Each rig view r
   metric-large 103 / 2.2 GB (runs at 504x322); Depth Pro 2 per image H+ 213 / 5.5 GB, L 114 / 2.1 GB, B 45 / 0.7 GB,
   S 38 / 0.3 GB; video mode (16 / 4) H+ 274 / 6.9 GB, L 158 / 3.1 GB, B 61 / 1.5 GB, S 30 / 0.7 GB. Only H+ video is
   scored for accuracy so far.
+- **DA3 removed from the stack.** It was still used to predict which image pairs overlap (`match_clip --model`) and as
+  the depth prior of the C calibration; both take `--model dp2-h`, and C no longer needs approach A's init (`--no-init`).
+  Fisheye mounts vs truth, DA3 -> Depth Pro 2: sim_indoor 0.052 deg / 0.24 cm -> 0.055 / 0.22, sim_indoor2 0.045 / 0.33
+  -> 0.046 / 0.40; the real clip's gate rejects either way. T on frames 40-55 (OAK within 8 m), DA3 pairs + mounts ->
+  only the DA3 matches whose pair Depth Pro 2 also picks: sim_indoor abs_rel 0.038 -> 0.036, held-out OAK 0.073 -> 0.077;
+  sim_indoor2 0.030 -> 0.032, 0.058 -> 0.058; real held-out OAK 0.098 -> 0.099. With DISK + LightGlue actually re-run on
+  Depth Pro 2's pairs (abra, 22 frames, 272 s): 11% more fisheye-fisheye matches, real held-out OAK 0.100.
 - Open: cap or down-weight far predictions in T and fusion, rather than in the metric; `--single` (per-image) ablation.
 
 Done 2026-12-12 — **TSDF fusion** (`scripts/run_fuse.py`): all views + OAK depth into one volume, keep only surface seen by
