@@ -2,7 +2,7 @@
 
 Consistent, metric, 360° depth around the RAMMP wheelchair from its 6 Kannala-Brandt fisheyes (upside down,
 ~200° FOV), the scene OAK-D (arm_mount) and wrist OAK-D (arm_end_effector_link, both wobble in TF), wheel
-odometry and IMU, for the RammpUI 3D world. Offline and quality first for now (not Jetson-bound).
+odometry and IMU, for the RammpUI 3D world. Offline and quality first until 2026-12-28; now also a live loop on the Jetson (below).
 End goal: a real robot bag (snorlax) rendered in the latest RammpUI.
 
 How it works today: monocular depth (Depth Pro 2 H+) per pinhole view cut from the fisheyes (`mcf/views.py`: 5 views x 6
@@ -51,6 +51,36 @@ Outdoors (sim_outdoor) is weaker: C 0.20 vs A 0.25; the OAKs see sky / > 6 m, to
   chase / orbit / top shots, and a bird's-eye map coloured by distance to the chair.
 - `scripts/run_fuse.py CLIP METHOD`: TSDF-fused version of any method (same output format, so everything below works on it).
 - `scripts/pointcloud.py` (PLY + splat), `scripts/export_ui_bag.py` (bag for RammpUI).
+
+## Live on the Jetson (AGX Orin)
+
+JPEGs -> 18 views on the GPU (6 fisheyes x 3, 448x288, 110 deg) -> Depth Pro 2 in one TensorRT batch -> scale + tilt per
+view from the wrist OAK, floor and view overlaps (`mcf/live.py`) -> nvblox -> its mesh, which RammpUI's map already shows.
+
+    scripts/live_calib.py CLIP OUT_DIR calib.npz        # fixed mounts + floor, from an offline run
+    scripts/build_engine.py b b18.engine                # on the Jetson; checks the engine against float32 PyTorch
+    scripts/live_replay.py CLIP b18.engine calib.npz    # the loop, timed per stage; --out saves the depth
+    scripts/nvblox_replay.py DIR map.ply --hz 5         # that depth into nvblox (inside the lab's nvblox image)
+
+Measured on abra from clips (not live cameras yet). Depth error: 8 frames per clip, before mapping, depth within 8 m, scene
+OAK held out; sim against ground truth, real against the held-out OAK.
+
+| | loop alone | with nvblox running | depth / correction | sim_indoor | sim_indoor2 | real |
+|---|---|---|---|---|---|---|
+| Depth Pro 2 B | 4.5 Hz | 3.9 Hz | 140 / 73 ms | 11.4% | 7.6% | 12.4% |
+| Depth Pro 2 L | 2.1 Hz | 1.9 Hz | 392 / 73 ms | 7.8% | 4.5% | 12.2% |
+
+- nvblox at 5 cm keeps up with 18 views at 5 Hz (1.0 ms depth + 3.4 ms colour per view alone); at 3 cm it dropped 209+ of 504.
+- Real map against the held-out scene OAK: 10.1% (as of frame 54, 3 frames) and 14.5% (end of the clip, 5 frames, B and L
+  alike), reading 4-6% too far. The two real OAKs disagree by about that much (wrist +4.5%).
+- Dropped for live: feature matching (no gain over a fresh solve) and per-frame OAK re-registration (left the wrist OAK
+  1.3-3 deg off in sim, against 0.9 deg when its TF pose is trusted).
+- TensorRT trap: the ONNX exporter writes attention's softmax in FP16. B's depth then comes out 18-24% wrong with no error.
+  `build_engine.py` keeps that softmax in float32 (0.3-0.5% from PyTorch) and fails if the engine does not match.
+- [ ] Into rammp-perception's `fisheye_depth` node (PR #31), then the chair: live cameras, both OAKs, colour to nvblox less often.
+- [ ] Two OAKs that agree: a calibration session on the robot.
+- [ ] Speed up the correction (73 ms); score the live maps on sim, where the truth is known.
+- [ ] Depth Pro 2's weights are under Apple's research licence: a product needs permission or another model.
 
 ## Ideas / next steps
 
