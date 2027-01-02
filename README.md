@@ -55,7 +55,7 @@ Outdoors (sim_outdoor) is weaker: C 0.20 vs A 0.25; the OAKs see sky / > 6 m, to
 ## Live on the Jetson (AGX Orin)
 
 JPEGs -> 18 views on the GPU (6 fisheyes x 3, 448x288, 110 deg) -> Depth Pro 2 in one TensorRT batch -> scale + tilt per
-view from the wrist OAK, floor and view overlaps (`mcf/live.py`) -> nvblox -> its mesh, which RammpUI's map already shows.
+view from both OAKs, floor and view overlaps (`mcf/live.py`) -> nvblox -> its mesh, which RammpUI's map already shows.
 
     scripts/live_calib.py CLIP OUT_DIR calib.npz        # fixed mounts + floor, from an offline run
     scripts/build_engine.py b b18.engine                # on the Jetson; checks the engine against float32 PyTorch
@@ -73,13 +73,15 @@ OAK held out; sim against ground truth, real against the held-out OAK.
 - nvblox at 5 cm keeps up with 18 views at 5 Hz (1.0 ms depth + 3.4 ms colour per view alone); at 3 cm it dropped 209+ of 504.
 - Real map against the held-out scene OAK: 10.1% (as of frame 54, 3 frames) and 14.5% (end of the clip, 5 frames, B and L
   alike), reading 4-6% too far. The two real OAKs disagree by about that much (wrist +4.5%).
+- With both OAKs as input and the chair box cut out (the intended setup; the table held the scene OAK out): B 4.6 Hz alone,
+  correction 66 ms.
 - Dropped for live: feature matching (no gain over a fresh solve) and per-frame OAK re-registration (left the wrist OAK
   1.3-3 deg off in sim, against 0.9 deg when its TF pose is trusted).
 - TensorRT trap: the ONNX exporter writes attention's softmax in FP16. B's depth then comes out 18-24% wrong with no error.
   `build_engine.py` keeps that softmax in float32 (0.3-0.5% from PyTorch) and fails if the engine does not match.
-- [ ] Into rammp-perception's `fisheye_depth` node (PR #31), then the chair: live cameras, both OAKs, colour to nvblox less often.
+- [ ] Into rammp-perception's `fisheye_depth` node (PR #31), then the chair: live cameras, colour to nvblox less often.
 - [ ] Two OAKs that agree: a calibration session on the robot.
-- [ ] Speed up the correction (73 ms); score the live maps on sim, where the truth is known.
+- [ ] Speed up the correction (66 ms); score the live maps on sim, where the truth is known.
 - [ ] Depth Pro 2's weights are under Apple's research licence: a product needs permission or another model.
 
 ## Ideas / next steps

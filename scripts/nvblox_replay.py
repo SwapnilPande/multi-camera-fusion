@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Feed live_replay.py's output to nvblox at a fixed frame rate, then save its mesh (ROS 2, inside the lab's nvblox image).
 
-  nvblox_replay.py DIR OUT.ply [--hz 5]
+  nvblox_replay.py DIR OUT.ply [--hz 5] [--snapshots DIR]     --snapshots: not timed; saves the mesh after every frame
 
-DIR/<i>.npz: views (V,H,W) metres, rgb (V,H,W,3), view_T (V,4,4) base_from_view, odom_T (4,4), K (3,3).
+DIR/<i>.npz: views (V,H,W) metres, rgb (V,H,W,3), view_T (V,4,4) base_from_view, odom_T (4,4), K (3,3); optional OAKs: oak_depth,
+oak_rgb, oak_T, oak_K.
 All views go to nvblox's camera_0, each with its own frame id; nvblox looks its pose up in TF.
 """
 
@@ -51,6 +52,7 @@ def main():
     ap.add_argument("ply")
     ap.add_argument("--hz", type=float, default=5.0)
     ap.add_argument("--last", type=int, default=10**9, help="stop after this clip frame")
+    ap.add_argument("--snapshots")
     a = ap.parse_args()
     rclpy.init()
     node = rclpy.create_node("nvblox_replay")
@@ -60,29 +62,41 @@ def main():
     save = node.create_client(FilePath, "/nvblox_node/save_ply")
     if not save.wait_for_service(60):
         sys.exit("REPLAY nvblox_node did not come up")
+
+    def write(path):
+        f = save.call_async(FilePath.Request(file_path=path))
+        rclpy.spin_until_future_complete(node, f, timeout_sec=60)
+        return f
+
     files, late = [f for f in sorted(Path(a.dir).glob("*.npz")) if int(f.stem) <= a.last], 0
     frames, took = [dict(np.load(f)) for f in files], []
     static.sendTransform([tf("base_link", f"view_{k}", T, node.get_clock().now().to_msg()) for k, T in enumerate(frames[0]["view_T"])])
     time.sleep(2)
     for fr in frames:
         t0, stamp = time.time(), node.get_clock().now().to_msg()
-        moving.sendTransform(tf("odom", "base_link", fr["odom_T"], stamp))
-        for k, (d, rgb) in enumerate(zip(fr["views"], fr["rgb"])):
+        oaks = range(len(fr.get("oak_T", ())))
+        moving.sendTransform([tf("odom", "base_link", fr["odom_T"], stamp)] +
+                             [tf("base_link", f"oak_{k}", fr["oak_T"][k], stamp) for k in oaks])
+        items = [(f"view_{k}", d, rgb, fr["K"]) for k, (d, rgb) in enumerate(zip(fr["views"], fr["rgb"]))]
+        items += [(f"oak_{k}", fr["oak_depth"][k], fr["oak_rgb"][k], fr["oak_K"][k]) for k in oaks]
+        for name, d, rgb, K in items:
             info = CameraInfo(height=d.shape[0], width=d.shape[1], distortion_model="plumb_bob", d=[0.0] * 5)
-            info.header.stamp, info.header.frame_id = stamp, f"view_{k}"
-            info.k = fr["K"].ravel().tolist()
-            info.p = np.c_[fr["K"], np.zeros(3)].ravel().tolist()
-            pub["depth/image"].publish(image((d * 1000).clip(0, 65535).astype(np.uint16), "16UC1", stamp, f"view_{k}"))
+            info.header.stamp, info.header.frame_id = stamp, name
+            info.k = K.ravel().tolist()
+            info.p = np.c_[K, np.zeros(3)].ravel().tolist()
+            pub["depth/image"].publish(image((d.astype(np.float32) * 1000).clip(0, 65535).astype(np.uint16), "16UC1", stamp, name))
             pub["depth/camera_info"].publish(info)
-            pub["color/image"].publish(image(rgb, "rgb8", stamp, f"view_{k}"))
+            pub["color/image"].publish(image(rgb, "rgb8", stamp, name))
             pub["color/camera_info"].publish(info)
         left = 1 / a.hz - (time.time() - t0)
         late += left < 0
         took.append(time.time() - t0)
         time.sleep(max(0, left))
+        if a.snapshots:
+            time.sleep(1)
+            write(f"{a.snapshots}/{len(took) - 1:03d}.ply")
     time.sleep(3)
-    f = save.call_async(FilePath.Request(file_path=a.ply))
-    rclpy.spin_until_future_complete(node, f, timeout_sec=60)
+    f = write(a.ply)
     print("REPLAY frames", len(files), "late", late, "publish ms", round(1e3 * float(np.median(took))), "saved", f.result() and f.result().success, flush=True)
 
 

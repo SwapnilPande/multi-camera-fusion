@@ -92,7 +92,9 @@ class LiveSolver:
             xo, yo = self._xy(pix % self.W, pix // self.W)
             Xo = torch.stack([torch.ones_like(xo), xo, yo], -1)
             to = torch.log(q[..., 2].clamp(min=1e-6)) - torch.log(torch.gather(flat, 1, pix).clamp(min=1e-6))
-            to = torch.where(oak_ok, to, torch.zeros_like(to))
+            seen_by = torch.nonzero(oak_ok)[:, 0]  # only the (view, point) pairs that see each other
+            Xo, to = Xo[oak_ok], to[oak_ok]
+            XXo = (Xo[:, :, None] * Xo[:, None]).view(-1, 9)
 
         for it in range(iters):
             Hp, gp = torch.zeros(V, V, 3, 3, device=self.dev), torch.zeros(V, 3, device=self.dev)
@@ -133,10 +135,11 @@ class LiveSolver:
                 gp += torch.einsum("in,na->ia", torch.where(ok, w * t, torch.zeros_like(t)), X)
 
             if len(Q):
-                r = to - (Xo * p[:, None]).sum(-1)
-                w = self._huber(r, self.w[0], oak_ok & (r.abs() < (0.5 if it < 3 else 0.25)))
-                Hp[range(V), range(V)] += torch.einsum("vm,vma,vmb->vab", w, Xo, Xo)
-                gp += torch.einsum("vm,vma->va", w * to, Xo)
+                r = to - (Xo * p[seen_by]).sum(-1)
+                w = self._huber(r, self.w[0], r.abs() < (0.5 if it < 3 else 0.25))
+                diag = torch.zeros(V, 9, device=self.dev).index_add_(0, seen_by, w[:, None] * XXo)
+                Hp[range(V), range(V)] += diag.view(V, 3, 3)
+                gp.index_add_(0, seen_by, (w * to)[:, None] * Xo)
 
             Hp[range(V), range(V)] += torch.diag(self.w_prior)
             gp += self.w_prior * p0
